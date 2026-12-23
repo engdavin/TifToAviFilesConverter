@@ -281,6 +281,8 @@ fn batch_root_scan_and_config_roundtrip() {
     assert_eq!(prefixes, vec!["rec_T", "clip_T"]);
     let counts: Vec<usize> = items.iter().map(|i| i.file_count).collect();
     assert_eq!(counts, vec![3, 2]);
+    assert_eq!((items[0].width, items[0].height), (16, 16));
+    assert_eq!(items[0].missing_indices_count, 0);
 
     let cfg_path = temp.path().join("cfg.json");
     let cfg = AppConfig {
@@ -292,6 +294,7 @@ fn batch_root_scan_and_config_roundtrip() {
         codec: "MJPG".to_string(),
         resize_to_first: false,
         verify_output: true,
+        dark_mode: true,
     };
     assert!(save_config(&cfg, Some(&cfg_path)));
     let loaded = load_config(Some(&cfg_path));
