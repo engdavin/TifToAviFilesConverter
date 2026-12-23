@@ -1,0 +1,34 @@
+[package]
+name = "tif-to-avi-converter"
+version = "0.2.0"
+edition = "2021"
+description = "TIF image sequence to AVI video converter (Rust rewrite)"
+license = "MIT"
+
+[lib]
+name = "tif_to_avi_converter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "TifToAviConverter"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+eframe = "0.31"
+image = { version = "0.25", default-features = false, features = ["tiff"] }
+jpeg-encoder = "0.6"
+regex = "1"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tiff = "0.9"
+
+[dev-dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
