@@ -99,6 +99,9 @@ pub struct BatchFolderInfo {
     pub prefix: String,
     pub file_count: usize,
     pub output_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub missing_indices_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -996,6 +999,12 @@ pub fn scan_batch_root(
             tif_files.len()
         };
 
+        let (width, height, missing_indices_count) =
+            match scan_tif_folder(&folder_path, Some(&prefix)) {
+                Ok(scan) => (scan.width, scan.height, scan.missing_indices_count),
+                Err(_) => (0, 0, 0),
+            };
+
         let output_path = target_out_dir.join(format!("{folder_name}_output_video.avi"));
         results.push(BatchFolderInfo {
             folder_name,
@@ -1003,6 +1012,9 @@ pub fn scan_batch_root(
             prefix,
             file_count: matched_count,
             output_path,
+            width,
+            height,
+            missing_indices_count,
         });
     }
     Ok(results)

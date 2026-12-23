@@ -17,6 +17,7 @@ path = "src/main.rs"
 anyhow = "1"
 chrono = "0.4"
 eframe = "0.31"
+egui_extras = "0.31"
 image = { version = "0.25", default-features = false, features = ["tiff"] }
 jpeg-encoder = "0.6"
 regex = "1"

@@ -16,6 +16,7 @@ pub struct AppConfig {
     pub codec: String,
     pub resize_to_first: bool,
     pub verify_output: bool,
+    pub dark_mode: bool,
 }
 
 impl Default for AppConfig {
@@ -29,6 +30,7 @@ impl Default for AppConfig {
             codec: "AUTO".to_string(),
             resize_to_first: true,
             verify_output: true,
+            dark_mode: false,
         }
     }
 }
@@ -121,6 +123,7 @@ pub fn load_config(config_path: Option<&Path>) -> AppConfig {
         codec,
         resize_to_first: coerce_bool(raw.get("resize_to_first"), defaults.resize_to_first),
         verify_output: coerce_bool(raw.get("verify_output"), defaults.verify_output),
+        dark_mode: coerce_bool(raw.get("dark_mode"), defaults.dark_mode),
     }
 }
 
