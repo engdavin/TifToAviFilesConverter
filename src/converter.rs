@@ -51,6 +51,26 @@ pub struct ScanResult {
     pub height: u32,
 }
 
+impl ScanResult {
+    /// Return normalized timeline positions (0.0..=1.0) and missing frame counts
+    /// for each index gap between consecutive frames.
+    pub fn missing_gap_positions(&self) -> Vec<(f32, usize)> {
+        if self.frames.len() < 2 || self.missing_indices_count == 0 {
+            return Vec::new();
+        }
+        let denom = (self.frames.len() - 1) as f32;
+        let mut gaps = Vec::new();
+        for (i, w) in self.frames.windows(2).enumerate() {
+            if w[1].index > w[0].index + 1 {
+                let missing = w[1].index - w[0].index - 1;
+                let pos = ((i as f32) + 0.5) / denom;
+                gaps.push((pos.clamp(0.0, 1.0), missing));
+            }
+        }
+        gaps
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConversionOptions {
     pub input_folder: String,

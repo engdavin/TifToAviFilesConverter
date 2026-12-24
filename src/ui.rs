@@ -1,14 +1,20 @@
-//! Modern desktop GUI for TIF to AVI Converter (egui/eframe).
+//! Modern 3-pane desktop GUI for TIF to AVI Converter (egui/eframe).
+//!
+//! Architecture inspired by Rerun (egui), Apple HIG (Sidebar / Canvas / Inspector),
+//! GNOME HIG (Unified Header Bar), and Permute / LosslessCut:
+//! - Top:    Unified slim header bar (queue toggle, add folders, title/status pill, theme, settings)
+//! - Left:   Collapsible input queue sidebar (unified single & batch sequences)
+//! - Center: Frameless dark viewport + Rerun-style timeline with missing-frame gap markers
+//! - Right:  Contextual output inspector (settings for selected sequence + "apply to all")
+//! - Bottom: Slim status & action bar + collapsible, filterable log drawer
 
 use crate::config::{get_config_path, load_config, save_config, AppConfig};
 use crate::converter::{
     convert_tif_to_avi, format_duration, read_preview_rgba, scan_batch_root, scan_tif_folder,
-    suggest_output_path, BatchFolderInfo, ConversionOptions, ConversionResult, ConvertError,
-    ScanResult,
+    suggest_output_path, ConversionOptions, ConversionResult, ConvertError, ScanResult,
 };
 use chrono::Local;
 use eframe::egui;
-use egui_extras::{Column, TableBuilder};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +26,16 @@ use std::time::{Duration, Instant};
 
 const ALL_PREFIX_LABEL: &str = "全部 .tif/.tiff 文件（不限前缀）";
 
-// Palette: cool gray-white + tech blue + dark preview area, with optional dark theme.
+const CODEC_OPTIONS: [(&str, &str); 5] = [
+    ("自动推荐 (MJPG)", "AUTO"),
+    ("MJPG", "MJPG"),
+    ("DIVX（需 ffmpeg）", "DIVX"),
+    ("IYUV（无压缩）", "IYUV"),
+    ("XVID（需 ffmpeg）", "XVID"),
+];
+
+// ------------------------- Theme Palette -------------------------
+
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
 
 fn is_dark() -> bool {
@@ -33,25 +48,68 @@ fn set_dark_mode(dark: bool) {
 
 fn bg() -> egui::Color32 {
     if is_dark() {
-        egui::Color32::from_rgb(0x0F, 0x14, 0x1B)
+        egui::Color32::from_rgb(0x11, 0x16, 0x1D)
     } else {
-        egui::Color32::from_rgb(0xF5, 0xF7, 0xFA)
+        egui::Color32::from_rgb(0xF3, 0xF5, 0xF8)
     }
 }
-fn panel() -> egui::Color32 {
+
+fn surface() -> egui::Color32 {
     if is_dark() {
-        egui::Color32::from_rgb(0x16, 0x1D, 0x27)
+        egui::Color32::from_rgb(0x17, 0x1D, 0x26)
     } else {
         egui::Color32::from_rgb(0xFF, 0xFF, 0xFF)
     }
 }
+
+fn surface_alt() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(0x1E, 0x26, 0x32)
+    } else {
+        egui::Color32::from_rgb(0xF6, 0xF8, 0xFB)
+    }
+}
+
 fn input_bg() -> egui::Color32 {
     if is_dark() {
-        egui::Color32::from_rgb(0x10, 0x17, 0x20)
+        egui::Color32::from_rgb(0x0E, 0x14, 0x1C)
     } else {
-        egui::Color32::from_rgb(0xFF, 0xFF, 0xFF)
+        egui::Color32::from_rgb(0xF8, 0xFA, 0xFC)
     }
 }
+
+fn input_border() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(0x33, 0x41, 0x55)
+    } else {
+        egui::Color32::from_rgb(0xCB, 0xD5, 0xE1)
+    }
+}
+
+fn border() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(0x26, 0x30, 0x3D)
+    } else {
+        egui::Color32::from_rgb(0xDC, 0xE2, 0xEA)
+    }
+}
+
+fn canvas_bg() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(0x0B, 0x0E, 0x13)
+    } else {
+        egui::Color32::from_rgb(0x12, 0x16, 0x1C)
+    }
+}
+
+fn timeline_bg() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(0x10, 0x15, 0x1C)
+    } else {
+        egui::Color32::from_rgb(0x18, 0x1E, 0x27)
+    }
+}
+
 fn primary() -> egui::Color32 {
     if is_dark() {
         egui::Color32::from_rgb(0x3B, 0x82, 0xF6)
@@ -59,41 +117,39 @@ fn primary() -> egui::Color32 {
         egui::Color32::from_rgb(0x25, 0x63, 0xEB)
     }
 }
-fn primary_disabled() -> egui::Color32 {
+
+fn primary_hover() -> egui::Color32 {
     if is_dark() {
-        egui::Color32::from_rgb(0x25, 0x3A, 0x55)
+        egui::Color32::from_rgb(0x25, 0x63, 0xEB)
     } else {
-        egui::Color32::from_rgb(0x93, 0xC5, 0xFD)
+        egui::Color32::from_rgb(0x1D, 0x4E, 0xD8)
     }
 }
+
+fn soft_blue_bg() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(0x1B, 0x2B, 0x42)
+    } else {
+        egui::Color32::from_rgb(0xEC, 0xF4, 0xFF)
+    }
+}
+
 fn text_color() -> egui::Color32 {
     if is_dark() {
-        egui::Color32::from_rgb(0xE6, 0xED, 0xF7)
+        egui::Color32::from_rgb(0xE6, 0xED, 0xF5)
     } else {
         egui::Color32::from_rgb(0x18, 0x22, 0x30)
     }
 }
+
 fn muted() -> egui::Color32 {
     if is_dark() {
-        egui::Color32::from_rgb(0x94, 0xA3, 0xB8)
+        egui::Color32::from_rgb(0x8B, 0x98, 0xA8)
     } else {
         egui::Color32::from_rgb(0x66, 0x70, 0x85)
     }
 }
-fn border() -> egui::Color32 {
-    if is_dark() {
-        egui::Color32::from_rgb(0x2A, 0x36, 0x46)
-    } else {
-        egui::Color32::from_rgb(0xE2, 0xE8, 0xF0)
-    }
-}
-fn preview_bg() -> egui::Color32 {
-    if is_dark() {
-        egui::Color32::from_rgb(0x0B, 0x0F, 0x14)
-    } else {
-        egui::Color32::from_rgb(0x17, 0x1C, 0x24)
-    }
-}
+
 fn success() -> egui::Color32 {
     if is_dark() {
         egui::Color32::from_rgb(0x34, 0xD3, 0x99)
@@ -101,45 +157,85 @@ fn success() -> egui::Color32 {
         egui::Color32::from_rgb(0x15, 0x80, 0x3D)
     }
 }
+
 fn warn() -> egui::Color32 {
     if is_dark() {
         egui::Color32::from_rgb(0xFB, 0xBF, 0x24)
     } else {
-        egui::Color32::from_rgb(0xB4, 0x53, 0x09)
+        egui::Color32::from_rgb(0xD9, 0x77, 0x06)
     }
 }
+
 fn error() -> egui::Color32 {
     if is_dark() {
         egui::Color32::from_rgb(0xF8, 0x71, 0x71)
     } else {
-        egui::Color32::from_rgb(0xB9, 0x1C, 0x1C)
+        egui::Color32::from_rgb(0xDC, 0x26, 0x26)
     }
 }
+
 fn log_bg() -> egui::Color32 {
     if is_dark() {
-        egui::Color32::from_rgb(0x11, 0x18, 0x21)
+        egui::Color32::from_rgb(0x0E, 0x13, 0x1A)
     } else {
-        egui::Color32::from_rgb(0xFA, 0xFB, 0xFD)
+        egui::Color32::from_rgb(0xF8, 0xFA, 0xFC)
     }
 }
-fn soft_blue_bg() -> egui::Color32 {
-    if is_dark() {
-        egui::Color32::from_rgb(0x1D, 0x2B, 0x3F)
-    } else {
-        egui::Color32::from_rgb(0xEF, 0xF6, 0xFF)
+
+// ------------------------- Models -------------------------
+
+#[derive(Debug, Clone)]
+enum ItemStatus {
+    Idle,
+    Queued,
+    Running(f32),
+    Done(ConversionResult),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+struct QueueItem {
+    id: u64,
+    folder_path: PathBuf,
+    folder_name: String,
+    prefix: String,
+    output_video: String,
+    fps_text: String,
+    codec: String,
+    resize_to_first: bool,
+    verify_output: bool,
+    checked: bool,
+    scan: Option<ScanResult>,
+    scanning: bool,
+    scan_error: Option<String>,
+    status: ItemStatus,
+}
+
+impl QueueItem {
+    fn effective_prefix(&self) -> String {
+        let raw = self.prefix.trim();
+        if raw.is_empty() || raw == ALL_PREFIX_LABEL {
+            String::new()
+        } else {
+            raw.to_string()
+        }
+    }
+
+    fn effective_codec(&self) -> String {
+        normalize_codec(&self.codec)
+    }
+
+    fn frame_count(&self) -> usize {
+        self.scan.as_ref().map(|s| s.frames.len()).unwrap_or(0)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Single,
-    Batch,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveJob {
-    Single,
-    Batch,
+enum LogFilter {
+    All,
+    Warn,
+    Error,
 }
 
 #[derive(Debug, Clone)]
@@ -147,13 +243,6 @@ struct LogEntry {
     time: String,
     level: String,
     message: String,
-}
-
-#[derive(Debug, Clone)]
-struct BatchItem {
-    info: BatchFolderInfo,
-    selected: bool,
-    status: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,44 +260,31 @@ struct Dialog {
     message: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutcomeKind {
-    SingleDone,
-    BatchDone,
-    SingleFailed,
-}
-
 #[derive(Debug, Clone)]
 struct Outcome {
-    kind: OutcomeKind,
-    main: String,
+    succeeded: usize,
+    failed: usize,
+    total_jobs: usize,
+    last_video: String,
+    last_dir: String,
     detail: String,
-    output_video: String,
-    batch_output_dir: String,
-    failed_count: usize,
-}
-
-struct SingleScanPayload {
-    scan: ScanResult,
-    preview: Option<(u32, u32, Vec<u8>)>,
 }
 
 enum ScanMsg {
-    Single {
-        token: u64,
+    ItemScanned {
+        item_id: u64,
         force_auto_prefix: bool,
         silent: bool,
-        result: Result<SingleScanPayload, String>,
+        result: Result<ScanResult, String>,
     },
-    Batch {
+    SmartImport {
         token: u64,
-        silent: bool,
-        root: String,
-        result: Result<Vec<BatchFolderInfo>, String>,
+        root: PathBuf,
+        subfolders: Result<Vec<PathBuf>, String>,
     },
     FramePreview {
         token: u64,
-        scan_token: u64,
+        item_id: u64,
         index: usize,
         result: Result<(u32, u32, Vec<u8>), String>,
     },
@@ -219,103 +295,89 @@ enum WorkerMsg {
         level: String,
         message: String,
     },
-    Progress {
-        current: usize,
-        total: usize,
-        filename: String,
+    ItemStatus {
+        item_id: u64,
+        status: ItemStatus,
     },
-    BatchProgress {
-        item_index: usize,
+    Progress {
+        item_id: u64,
         job_index: usize,
         total_jobs: usize,
         current: usize,
         total: usize,
         label: String,
     },
-    BatchItemStatus {
-        index: usize,
-        status: String,
-    },
-    SingleDone(ConversionResult),
-    BatchDone {
+    JobFinished {
         succeeded: usize,
         failed: usize,
         total_jobs: usize,
+        last_video: String,
+        last_dir: String,
+        detail: String,
     },
     Cancelled(String),
-    Error(String),
 }
 
 pub struct TifToAviApp {
     config: AppConfig,
-    tab: Tab,
 
-    // Single folder state
-    input_folder: String,
-    prefix: String,
-    output_video: String,
-    fps_text: String,
-    codec: String,
-    resize_to_first: bool,
-    verify_output: bool,
-    current_scan: Option<ScanResult>,
-    detected_prefixes: Vec<String>,
-    preview_texture: Option<egui::TextureHandle>,
-    preview_filename: String,
-    preview_error: Option<String>,
-    stat_count: String,
-    stat_range: String,
-    stat_missing: String,
-    stat_resolution: String,
-    stat_duration: String,
-    single_scanning: bool,
-    single_scan_token: u64,
-    preview_index: usize,
-    preview_loading: bool,
-    preview_request_token: u64,
-    preview_cache: HashMap<usize, egui::TextureHandle>,
-    preview_cache_order: VecDeque<usize>,
-    pending_preview: Option<(usize, Instant)>,
+    // Unified queue state
+    items: Vec<QueueItem>,
+    next_item_id: u64,
+    selected_id: Option<u64>,
 
-    // Batch state
-    batch_root: String,
+    // Global defaults (shown in Inspector when queue is empty, and used for newly added items)
+    default_fps_text: String,
+    default_codec: String,
+    default_resize: bool,
+    default_verify: bool,
     batch_output_dir: String,
-    batch_fps_text: String,
-    batch_codec: String,
-    batch_resize: bool,
-    batch_verify: bool,
-    batch_items: Vec<BatchItem>,
-    batch_scanning: bool,
-    batch_scan_token: u64,
-    batch_scan_error: Option<String>,
+
+    // Layout toggles
+    sidebar_open: bool,
+    inspector_open: bool,
+
+    // Center viewport preview state (for currently selected item)
+    preview_item_id: Option<u64>,
+    preview_index: usize,
+    preview_texture: Option<egui::TextureHandle>,
+    preview_loading: bool,
+    preview_error: Option<String>,
+    preview_request_token: u64,
+    preview_cache: HashMap<(u64, usize), egui::TextureHandle>,
+    preview_cache_order: VecDeque<(u64, usize)>,
+    pending_preview: Option<(u64, usize, Instant)>,
 
     // Background scan channel
+    scan_token: u64,
+    importing: bool,
     scan_tx: Sender<ScanMsg>,
     scan_rx: Receiver<ScanMsg>,
 
-    // Progress / log
-    progress: f32,
-    progress_text: String,
-    log_entries: Vec<LogEntry>,
-    log_open: bool,
-
     // Conversion worker
-    running: Option<ActiveJob>,
+    running: bool,
     cancel_flag: Arc<AtomicBool>,
     rx: Option<Receiver<WorkerMsg>>,
     worker: Option<JoinHandle<()>>,
     job_start: Option<Instant>,
-    last_output_video: String,
-    last_batch_output_dir: String,
+    progress: f32,
+    progress_text: String,
     outcome: Option<Outcome>,
 
-    // Windows / dialogs
+    // Log drawer
+    log_entries: Vec<LogEntry>,
+    log_open: bool,
+    log_filter: LogFilter,
+
+    // Modals / overlays
     dialog: Option<Dialog>,
     settings_open: bool,
     enlarge_preview: bool,
     allow_close: bool,
     drag_hover: bool,
 }
+
+// ------------------------- Helpers -------------------------
 
 fn format_fps_value(fps: f64) -> String {
     if fps.fract() == 0.0 {
@@ -325,8 +387,12 @@ fn format_fps_value(fps: f64) -> String {
     }
 }
 
-fn format_fps_display(fps: f64) -> String {
-    format_fps_value(fps)
+fn normalize_codec(codec: &str) -> String {
+    let c = codec.trim().to_uppercase();
+    match c.as_str() {
+        "AUTO" | "MJPG" | "DIVX" | "IYUV" | "XVID" => c,
+        _ => "AUTO".to_string(),
+    }
 }
 
 fn codec_display(codec: &str) -> &'static str {
@@ -335,34 +401,32 @@ fn codec_display(codec: &str) -> &'static str {
         "DIVX" => "DIVX（需 ffmpeg）",
         "IYUV" => "IYUV（无压缩）",
         "XVID" => "XVID（需 ffmpeg）",
-        _ => "自动推荐",
+        _ => "自动推荐 (MJPG)",
     }
 }
 
-const CODEC_OPTIONS: [(&str, &str); 5] = [
-    ("自动推荐", "AUTO"),
-    ("MJPG", "MJPG"),
-    ("DIVX（需 ffmpeg）", "DIVX"),
-    ("IYUV（无压缩）", "IYUV"),
-    ("XVID（需 ffmpeg）", "XVID"),
-];
+fn parse_fps(raw: &str) -> Result<f64, String> {
+    let fps = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "帧率 (FPS) 必须是有效数字，例如 30。".to_string())?;
+    if !fps.is_finite() || fps <= 0.0 || fps > 1000.0 {
+        return Err("帧率 (FPS) 必须在 (0, 1000] 范围内。".to_string());
+    }
+    Ok(fps)
+}
 
 fn configure_fonts(ctx: &egui::Context) {
-    // CJK face candidates with explicit TTC face index where needed.
-    // Prefer a medium-weight face so Chinese UI text stays crisp at small sizes.
     let cjk_candidates: [(&str, u32); 16] = [
-        // Windows
         ("C:\\Windows\\Fonts\\msyh.ttc", 0),
         ("C:\\Windows\\Fonts\\msyh.ttf", 0),
         ("C:\\Windows\\Fonts\\simhei.ttf", 0),
         ("C:\\Windows\\Fonts\\simsun.ttc", 0),
-        // macOS: Heiti SC Medium (index 1) gives a balanced medium weight.
         ("/System/Library/Fonts/STHeiti Medium.ttc", 1),
         ("/System/Library/Fonts/PingFang.ttc", 0),
         ("/System/Library/Fonts/Hiragino Sans GB.ttc", 2),
         ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
         ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
-        // Linux
         ("/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf", 0),
         ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
         ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
@@ -373,25 +437,20 @@ fn configure_fonts(ctx: &egui::Context) {
     ];
 
     let latin_candidates = [
-        // Windows
         "C:\\Windows\\Fonts\\segoeui.ttf",
-        // macOS system font
         "/System/Library/Fonts/SFNS.ttf",
-        // Linux
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ];
 
     let mut fonts = egui::FontDefinitions::default();
 
-    // Latin/UI font first, so ASCII, digits and arrows use the native-looking face.
     for path in latin_candidates {
         if let Ok(bytes) = fs::read(path) {
             if !bytes.is_empty() {
-                fonts.font_data.insert(
-                    "latin".to_owned(),
-                    egui::FontData::from_owned(bytes).into(),
-                );
+                fonts
+                    .font_data
+                    .insert("latin".to_owned(), egui::FontData::from_owned(bytes).into());
                 fonts
                     .families
                     .entry(egui::FontFamily::Proportional)
@@ -402,7 +461,6 @@ fn configure_fonts(ctx: &egui::Context) {
         }
     }
 
-    // CJK fallback font for Chinese labels and messages.
     for (path, index) in cjk_candidates {
         if let Ok(bytes) = fs::read(path) {
             if !bytes.is_empty() {
@@ -435,36 +493,23 @@ fn configure_style(ctx: &egui::Context) {
         egui::Visuals::light()
     };
     visuals.panel_fill = bg();
-    visuals.window_fill = panel();
+    visuals.window_fill = surface();
     visuals.extreme_bg_color = input_bg();
-    visuals.faint_bg_color = if dark {
-        egui::Color32::from_rgb(0x1A, 0x22, 0x30)
-    } else {
-        egui::Color32::from_rgb(0xF1, 0xF5, 0xF9)
-    };
+    visuals.faint_bg_color = surface_alt();
     visuals.window_stroke = egui::Stroke::new(1.0_f32, border());
     visuals.override_text_color = Some(text_color());
     visuals.selection.bg_fill = primary();
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
 
-    visuals.widgets.noninteractive.bg_fill = panel();
-    visuals.widgets.noninteractive.weak_bg_fill = panel();
+    visuals.widgets.noninteractive.bg_fill = surface();
+    visuals.widgets.noninteractive.weak_bg_fill = surface();
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border());
-    visuals.widgets.noninteractive.fg_stroke =
-        egui::Stroke::new(1.0_f32, muted());
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, muted());
     visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
 
-    visuals.widgets.inactive.bg_fill = if dark {
-        input_bg()
-    } else {
-        egui::Color32::from_rgb(0xFF, 0xFF, 0xFF)
-    };
-    visuals.widgets.inactive.weak_bg_fill = if dark {
-        egui::Color32::from_rgb(0x1B, 0x24, 0x30)
-    } else {
-        egui::Color32::from_rgb(0xF8, 0xFA, 0xFC)
-    };
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border());
+    visuals.widgets.inactive.bg_fill = input_bg();
+    visuals.widgets.inactive.weak_bg_fill = surface_alt();
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, input_border());
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text_color());
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
 
@@ -493,51 +538,40 @@ fn configure_style(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-    style.spacing.button_padding = egui::vec2(12.0, 7.0);
-    style.spacing.interact_size.y = 34.0;
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = 30.0;
     style.text_styles.insert(
         egui::TextStyle::Body,
-        egui::FontId::new(15.0, egui::FontFamily::Proportional),
+        egui::FontId::new(13.5, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        egui::FontId::new(14.5, egui::FontFamily::Proportional),
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::new(12.5, egui::FontFamily::Proportional),
+        egui::FontId::new(11.5, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Heading,
-        egui::FontId::new(20.0, egui::FontFamily::Proportional),
+        egui::FontId::new(17.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Monospace,
-        egui::FontId::new(13.5, egui::FontFamily::Monospace),
+        egui::FontId::new(12.5, egui::FontFamily::Monospace),
     );
     ctx.set_style(style);
 }
 
-fn card_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(panel())
-        .stroke(egui::Stroke::new(1.0_f32, border()))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(18))
-}
-
-fn compact_card_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(panel())
-        .stroke(egui::Stroke::new(1.0_f32, border()))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(14, 10))
-}
+// ------------------------- Custom Vector Icons & Buttons -------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Icon {
     None,
+    Sidebar,
+    Inspector,
+    Plus,
     Folder,
     Play,
     Cancel,
@@ -549,6 +583,7 @@ enum Icon {
     ChevronLeft,
     ChevronRight,
     Download,
+    Trash,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -557,62 +592,80 @@ enum BtnStyle {
     Secondary,
     Danger,
     Ghost,
+    DarkGhost,
 }
 
-fn paint_icon(
-    painter: &egui::Painter,
-    icon: Icon,
-    rect: egui::Rect,
-    color: egui::Color32,
-) {
+fn paint_icon(painter: &egui::Painter, icon: Icon, rect: egui::Rect, color: egui::Color32) {
     let c = rect.center();
     let scale = (rect.width().min(rect.height()) / 16.0).max(0.6);
     let p = |x: f32, y: f32| egui::pos2(c.x + x * scale, c.y + y * scale);
-    let stroke = egui::Stroke::new((1.6 * scale).max(1.1), color);
+    let stroke = egui::Stroke::new((1.5 * scale).max(1.1), color);
 
     match icon {
         Icon::None => {}
+        Icon::Sidebar => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(-6.5, -5.0), p(6.5, 5.0)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-2.2, -5.0), p(-2.2, 5.0)], stroke);
+        }
+        Icon::Inspector => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(-6.5, -5.0), p(6.5, 5.0)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(2.2, -5.0), p(2.2, 5.0)], stroke);
+        }
+        Icon::Plus => {
+            painter.line_segment([p(0.0, -5.5), p(0.0, 5.5)], stroke);
+            painter.line_segment([p(-5.5, 0.0), p(5.5, 0.0)], stroke);
+        }
         Icon::Play => {
             painter.add(egui::Shape::convex_polygon(
-                vec![p(-3.8, -5.6), p(6.0, 0.0), p(-3.8, 5.6)],
+                vec![p(-3.5, -5.2), p(5.8, 0.0), p(-3.5, 5.2)],
                 color,
                 egui::Stroke::NONE,
             ));
         }
         Icon::Folder => {
             let pts = [
-                p(-7.0, -5.0),
-                p(-2.4, -5.0),
-                p(-0.8, -2.8),
-                p(7.0, -2.8),
-                p(7.0, 5.5),
-                p(-7.0, 5.5),
-                p(-7.0, -5.0),
+                p(-6.5, -4.8),
+                p(-2.0, -4.8),
+                p(-0.5, -2.6),
+                p(6.5, -2.6),
+                p(6.5, 5.2),
+                p(-6.5, 5.2),
+                p(-6.5, -4.8),
             ];
             for w in pts.windows(2) {
                 painter.line_segment([w[0], w[1]], stroke);
             }
         }
         Icon::Cancel => {
-            painter.line_segment([p(-5.0, -5.0), p(5.0, 5.0)], stroke);
-            painter.line_segment([p(5.0, -5.0), p(-5.0, 5.0)], stroke);
+            painter.line_segment([p(-4.8, -4.8), p(4.8, 4.8)], stroke);
+            painter.line_segment([p(4.8, -4.8), p(-4.8, 4.8)], stroke);
         }
         Icon::Settings => {
-            for (y, knob) in [(-5.0, -2.8), (0.0, 3.0), (5.0, -0.8)] {
-                painter.line_segment([p(-7.0, y), p(7.0, y)], stroke);
-                painter.circle_filled(p(knob, y), 1.8 * scale, color);
+            for (y, knob) in [(-4.8, -2.6), (0.0, 2.8), (4.8, -0.6)] {
+                painter.line_segment([p(-6.5, y), p(6.5, y)], stroke);
+                painter.circle_filled(p(knob, y), 1.7 * scale, color);
             }
         }
         Icon::Refresh => {
             let mut points = Vec::new();
             let start = -std::f32::consts::FRAC_PI_2;
             let end = start + std::f32::consts::PI * 1.45;
-            for i in 0..=20 {
-                let t = i as f32 / 20.0;
+            for i in 0..=18 {
+                let t = i as f32 / 18.0;
                 let a = start + (end - start) * t;
                 points.push(egui::pos2(
-                    c.x + a.cos() * 6.0 * scale,
-                    c.y + a.sin() * 6.0 * scale,
+                    c.x + a.cos() * 5.6 * scale,
+                    c.y + a.sin() * 5.6 * scale,
                 ));
             }
             for w in points.windows(2) {
@@ -620,53 +673,70 @@ fn paint_icon(
             }
             if let Some(end_pt) = points.last().copied() {
                 painter.line_segment(
-                    [end_pt, egui::pos2(end_pt.x - 3.4 * scale, end_pt.y - 1.6 * scale)],
+                    [
+                        end_pt,
+                        egui::pos2(end_pt.x - 3.0 * scale, end_pt.y - 1.5 * scale),
+                    ],
                     stroke,
                 );
                 painter.line_segment(
-                    [end_pt, egui::pos2(end_pt.x + 0.8 * scale, end_pt.y - 3.8 * scale)],
+                    [
+                        end_pt,
+                        egui::pos2(end_pt.x + 0.8 * scale, end_pt.y - 3.4 * scale),
+                    ],
                     stroke,
                 );
             }
         }
         Icon::Expand => {
-            painter.line_segment([p(-6.0, 6.0), p(-1.5, 1.5)], stroke);
-            painter.line_segment([p(-6.0, 6.0), p(-6.0, 1.5)], stroke);
-            painter.line_segment([p(-6.0, 6.0), p(-1.5, 6.0)], stroke);
-            painter.line_segment([p(6.0, -6.0), p(1.5, -1.5)], stroke);
-            painter.line_segment([p(6.0, -6.0), p(6.0, -1.5)], stroke);
-            painter.line_segment([p(6.0, -6.0), p(1.5, -6.0)], stroke);
+            painter.line_segment([p(-5.5, 5.5), p(-1.4, 1.4)], stroke);
+            painter.line_segment([p(-5.5, 5.5), p(-5.5, 1.4)], stroke);
+            painter.line_segment([p(-5.5, 5.5), p(-1.4, 5.5)], stroke);
+            painter.line_segment([p(5.5, -5.5), p(1.4, -1.4)], stroke);
+            painter.line_segment([p(5.5, -5.5), p(5.5, -1.4)], stroke);
+            painter.line_segment([p(5.5, -5.5), p(1.4, -5.5)], stroke);
         }
         Icon::List => {
-            for y in [-4.8, 0.0, 4.8] {
-                painter.line_segment([p(-6.0, y), p(6.0, y)], stroke);
+            for y in [-4.5, 0.0, 4.5] {
+                painter.line_segment([p(-5.8, y), p(5.8, y)], stroke);
             }
         }
         Icon::More => {
-            for x in [-5.0, 0.0, 5.0] {
+            for x in [-4.5, 0.0, 4.5] {
                 painter.circle_filled(p(x, 0.0), 1.3 * scale, color);
             }
         }
         Icon::ChevronLeft => {
-            painter.line_segment([p(2.0, -5.0), p(-3.0, 0.0)], stroke);
-            painter.line_segment([p(-3.0, 0.0), p(2.0, 5.0)], stroke);
+            painter.line_segment([p(2.0, -4.8), p(-2.8, 0.0)], stroke);
+            painter.line_segment([p(-2.8, 0.0), p(2.0, 4.8)], stroke);
         }
         Icon::ChevronRight => {
-            painter.line_segment([p(-2.0, -5.0), p(3.0, 0.0)], stroke);
-            painter.line_segment([p(3.0, 0.0), p(-2.0, 5.0)], stroke);
+            painter.line_segment([p(-2.0, -4.8), p(2.8, 0.0)], stroke);
+            painter.line_segment([p(2.8, 0.0), p(-2.0, 4.8)], stroke);
         }
         Icon::Download => {
-            painter.line_segment([p(0.0, -6.0), p(0.0, 2.5)], stroke);
-            painter.line_segment([p(-3.5, -0.8), p(0.0, 2.7)], stroke);
-            painter.line_segment([p(3.5, -0.8), p(0.0, 2.7)], stroke);
-            painter.line_segment([p(-6.0, 4.2), p(-6.0, 6.0)], stroke);
-            painter.line_segment([p(-6.0, 6.0), p(6.0, 6.0)], stroke);
-            painter.line_segment([p(6.0, 4.2), p(6.0, 6.0)], stroke);
+            painter.line_segment([p(0.0, -5.5), p(0.0, 2.2)], stroke);
+            painter.line_segment([p(-3.2, -0.8), p(0.0, 2.5)], stroke);
+            painter.line_segment([p(3.2, -0.8), p(0.0, 2.5)], stroke);
+            painter.line_segment([p(-5.5, 4.0), p(-5.5, 5.6)], stroke);
+            painter.line_segment([p(-5.5, 5.6), p(5.5, 5.6)], stroke);
+            painter.line_segment([p(5.5, 4.0), p(5.5, 5.6)], stroke);
+        }
+        Icon::Trash => {
+            painter.line_segment([p(-5.5, -3.5), p(5.5, -3.5)], stroke);
+            painter.line_segment([p(-2.0, -5.5), p(2.0, -5.5)], stroke);
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(-4.0, -3.5), p(4.0, 5.5)),
+                1.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
         }
     }
 }
 
-fn icon_button_response(
+#[allow(clippy::too_many_arguments)]
+fn icon_btn(
     ui: &mut egui::Ui,
     icon: Icon,
     text: &str,
@@ -677,9 +747,24 @@ fn icon_button_response(
     font_size: f32,
 ) -> egui::Response {
     let font = egui::FontId::new(font_size, egui::FontFamily::Proportional);
-    let text_color = match style {
-        BtnStyle::Primary => egui::Color32::WHITE,
+    let fg = match style {
+        BtnStyle::Primary => {
+            if enabled {
+                egui::Color32::WHITE
+            } else if is_dark() {
+                egui::Color32::from_rgb(0x64, 0x74, 0x8B)
+            } else {
+                egui::Color32::from_rgb(0x94, 0xA3, 0xB8)
+            }
+        }
         BtnStyle::Danger => error(),
+        BtnStyle::DarkGhost => {
+            if enabled {
+                egui::Color32::from_rgb(0xE2, 0xE8, 0xF0)
+            } else {
+                egui::Color32::from_rgb(0x5B, 0x67, 0x78)
+            }
+        }
         BtnStyle::Secondary | BtnStyle::Ghost => {
             if enabled {
                 text_color()
@@ -688,19 +773,21 @@ fn icon_button_response(
             }
         }
     };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font, text_color);
-    let icon_w = if icon == Icon::None { 0.0 } else { 16.0 };
-    let gap = if icon == Icon::None || text.is_empty() { 0.0 } else { 6.0 };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let icon_w = if icon == Icon::None { 0.0 } else { 14.0 };
+    let gap = if icon == Icon::None || text.is_empty() {
+        0.0
+    } else {
+        5.0
+    };
     let pad_x = match style {
-        BtnStyle::Ghost => 6.0,
-        _ => 12.0,
+        BtnStyle::Ghost | BtnStyle::DarkGhost => 7.0,
+        _ => 11.0,
     };
     let content_w = icon_w + gap + galley.size().x;
     let desired = egui::vec2(
         (content_w + pad_x * 2.0).max(min_width),
-        min_height.max(if style == BtnStyle::Ghost { 24.0 } else { 30.0 }),
+        min_height.max(24.0),
     );
     let sense = if enabled {
         egui::Sense::click()
@@ -718,13 +805,13 @@ fn icon_button_response(
         let fill = match style {
             BtnStyle::Primary => {
                 if !enabled {
-                    primary_disabled()
-                } else if hovered {
                     if is_dark() {
-                        egui::Color32::from_rgb(0x25, 0x63, 0xEB)
+                        egui::Color32::from_rgb(0x23, 0x2D, 0x3A)
                     } else {
-                        egui::Color32::from_rgb(0x1D, 0x4E, 0xD8)
+                        egui::Color32::from_rgb(0xE2, 0xE8, 0xF0)
                     }
+                } else if hovered {
+                    primary_hover()
                 } else {
                     primary()
                 }
@@ -733,18 +820,18 @@ fn icon_button_response(
                 if hovered {
                     soft_blue_bg()
                 } else {
-                    panel()
+                    surface_alt()
                 }
             }
             BtnStyle::Danger => {
                 if hovered {
                     if is_dark() {
-                        egui::Color32::from_rgb(0x3A, 0x1D, 0x20)
+                        egui::Color32::from_rgb(0x3E, 0x1E, 0x22)
                     } else {
                         egui::Color32::from_rgb(0xFE, 0xE2, 0xE2)
                     }
                 } else if is_dark() {
-                    egui::Color32::from_rgb(0x2A, 0x17, 0x19)
+                    egui::Color32::from_rgb(0x2B, 0x17, 0x1A)
                 } else {
                     egui::Color32::from_rgb(0xFE, 0xF2, 0xF2)
                 }
@@ -756,11 +843,20 @@ fn icon_button_response(
                     egui::Color32::TRANSPARENT
                 }
             }
+            BtnStyle::DarkGhost => {
+                if hovered {
+                    egui::Color32::from_rgb(0x25, 0x30, 0x40)
+                } else {
+                    egui::Color32::from_rgb(0x1B, 0x23, 0x2E)
+                }
+            }
         };
         let painter = ui.painter();
         painter.rect_filled(rect, egui::CornerRadius::same(6), fill);
-        if matches!(style, BtnStyle::Secondary | BtnStyle::Danger) {
-            let stroke_color = if hovered {
+        if matches!(style, BtnStyle::Secondary | BtnStyle::Danger | BtnStyle::DarkGhost) {
+            let stroke_color = if style == BtnStyle::DarkGhost {
+                egui::Color32::from_rgb(0x2E, 0x3B, 0x4E)
+            } else if hovered {
                 primary()
             } else if style == BtnStyle::Danger {
                 if is_dark() {
@@ -769,7 +865,7 @@ fn icon_button_response(
                     egui::Color32::from_rgb(0xFE, 0xCA, 0xCA)
                 }
             } else {
-                border()
+                input_border()
             };
             painter.rect_stroke(
                 rect,
@@ -784,7 +880,7 @@ fn icon_button_response(
                 egui::pos2(start_x + icon_w / 2.0, rect.center().y),
                 egui::vec2(icon_w, icon_w),
             );
-            paint_icon(painter, icon, icon_rect, text_color);
+            paint_icon(painter, icon, icon_rect, fg);
         }
         painter.galley(
             egui::pos2(
@@ -792,85 +888,44 @@ fn icon_button_response(
                 rect.center().y - galley.size().y / 2.0,
             ),
             galley,
-            text_color,
+            fg,
         );
     }
     response
 }
 
-fn primary_icon_button(ui: &mut egui::Ui, icon: Icon, text: &str, enabled: bool) -> bool {
-    icon_button_response(
-        ui,
-        icon,
-        text,
-        enabled,
-        BtnStyle::Primary,
-        132.0,
-        42.0,
-        14.5,
-    )
-    .clicked()
+fn draw_badge(ui: &mut egui::Ui, text: &str, fg: egui::Color32) -> egui::Response {
+    let bg_fill = egui::Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 34);
+    let font = egui::FontId::new(10.5, egui::FontFamily::Proportional);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let desired = egui::vec2(galley.size().x + 10.0, 18.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(4), bg_fill);
+        ui.painter().galley(
+            egui::pos2(rect.min.x + 5.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            fg,
+        );
+    }
+    resp
 }
 
-fn secondary_button(ui: &mut egui::Ui, text: &str) -> bool {
-    secondary_icon_button(ui, Icon::None, text)
-}
-
-fn secondary_icon_button(ui: &mut egui::Ui, icon: Icon, text: &str) -> bool {
-    icon_button_response(ui, icon, text, true, BtnStyle::Secondary, 0.0, 36.0, 14.0).clicked()
-}
-
-fn compact_secondary_icon_button(ui: &mut egui::Ui, icon: Icon, text: &str) -> bool {
-    icon_button_response(ui, icon, text, true, BtnStyle::Secondary, 0.0, 30.0, 13.0).clicked()
-}
-
-fn danger_icon_button(ui: &mut egui::Ui, icon: Icon, text: &str) -> bool {
-    icon_button_response(ui, icon, text, true, BtnStyle::Danger, 0.0, 36.0, 14.0).clicked()
-}
-
-fn ghost_button(ui: &mut egui::Ui, icon: Icon, text: &str) -> bool {
-    icon_button_response(ui, icon, text, true, BtnStyle::Ghost, 0.0, 24.0, 12.5).clicked()
+fn section_heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(11.0)
+            .strong()
+            .color(muted()),
+    );
 }
 
 fn field_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(12.5).color(muted()));
+    ui.label(egui::RichText::new(text).size(11.5).color(muted()));
 }
 
-fn tab_button(ui: &mut egui::Ui, icon: Icon, text: &str, active: bool) -> bool {
-    let style = if active {
-        BtnStyle::Primary
-    } else {
-        BtnStyle::Ghost
-    };
-    icon_button_response(ui, icon, text, true, style, 104.0, 32.0, 13.5).clicked()
-}
-
-fn shorten_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else {
-        let head: String = text.chars().take(max_chars.saturating_sub(3)).collect();
-        format!("{head}...")
-    }
-}
-
-fn batch_status_display(item: &BatchItem) -> (String, egui::Color32) {
-    if item.status == "待转换" && item.info.missing_indices_count > 0 {
-        (
-            format!("跳号 {} 帧", item.info.missing_indices_count),
-            warn(),
-        )
-    } else {
-        match item.status.as_str() {
-            "已完成" => ("已完成".to_string(), success()),
-            "失败" => ("失败".to_string(), error()),
-            "已取消" => ("已取消".to_string(), muted()),
-            "排队中" => ("等待中".to_string(), muted()),
-            s if s.starts_with("转换中") => (s.to_string(), primary()),
-            s => (s.to_string(), text_color()),
-        }
-    }
-}
+// ------------------------- App Core -------------------------
 
 impl TifToAviApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -879,110 +934,66 @@ impl TifToAviApp {
         set_dark_mode(config.dark_mode);
         configure_style(&cc.egui_ctx);
         let (scan_tx, scan_rx) = mpsc::channel();
-        let app = Self {
-            input_folder: config.input_folder.clone(),
-            prefix: String::new(),
-            output_video: String::new(),
-            fps_text: format_fps_value(config.fps),
-            codec: config.codec.clone(),
-            resize_to_first: config.resize_to_first,
-            verify_output: config.verify_output,
-            current_scan: None,
-            detected_prefixes: Vec::new(),
-            preview_texture: None,
-            preview_filename: String::new(),
-            preview_error: None,
-            stat_count: "-".to_string(),
-            stat_range: "-".to_string(),
-            stat_missing: "-".to_string(),
-            stat_resolution: "-".to_string(),
-            stat_duration: "-".to_string(),
-            single_scanning: false,
-            single_scan_token: 0,
+
+        let mut app = Self {
+            default_fps_text: format_fps_value(config.fps),
+            default_codec: config.codec.clone(),
+            default_resize: config.resize_to_first,
+            default_verify: config.verify_output,
+            batch_output_dir: config.batch_output_dir.clone(),
+            items: Vec::new(),
+            next_item_id: 1,
+            selected_id: None,
+            sidebar_open: false,
+            inspector_open: true,
+            preview_item_id: None,
             preview_index: 0,
+            preview_texture: None,
             preview_loading: false,
+            preview_error: None,
             preview_request_token: 0,
             preview_cache: HashMap::new(),
             preview_cache_order: VecDeque::new(),
             pending_preview: None,
-            batch_root: config.batch_root.clone(),
-            batch_output_dir: config.batch_output_dir.clone(),
-            batch_fps_text: format_fps_value(config.fps),
-            batch_codec: config.codec.clone(),
-            batch_resize: config.resize_to_first,
-            batch_verify: config.verify_output,
-            batch_items: Vec::new(),
-            batch_scanning: false,
-            batch_scan_token: 0,
-            batch_scan_error: None,
+            scan_token: 0,
+            importing: false,
             scan_tx,
             scan_rx,
-            progress: 0.0,
-            progress_text: String::new(),
-            log_entries: Vec::new(),
-            log_open: false,
-            running: None,
+            running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             rx: None,
             worker: None,
             job_start: None,
-            last_output_video: String::new(),
-            last_batch_output_dir: String::new(),
+            progress: 0.0,
+            progress_text: String::new(),
             outcome: None,
+            log_entries: Vec::new(),
+            log_open: false,
+            log_filter: LogFilter::All,
             dialog: None,
             settings_open: false,
             enlarge_preview: false,
             allow_close: false,
             drag_hover: false,
-            tab: Tab::Single,
             config,
         };
-
-        let mut app = app;
         app.load_initial_state();
         app
     }
 
     fn load_initial_state(&mut self) {
-        if !self.config.input_folder.is_empty() && Path::new(&self.config.input_folder).is_dir() {
-            self.request_single_scan(false, true);
-        }
-        if !self.config.batch_root.is_empty() && Path::new(&self.config.batch_root).is_dir() {
-            self.request_batch_scan(true);
-        }
-    }
-
-    fn effective_prefix(&self) -> String {
-        let raw = self.prefix.trim();
-        if raw.is_empty() || raw == ALL_PREFIX_LABEL {
-            String::new()
-        } else {
-            raw.to_string()
-        }
-    }
-
-    fn effective_codec(&self) -> String {
-        let c = self.codec.trim().to_uppercase();
-        match c.as_str() {
-            "AUTO" | "MJPG" | "DIVX" | "IYUV" | "XVID" => c,
-            _ => "AUTO".to_string(),
-        }
-    }
-
-    fn effective_batch_codec(&self) -> String {
-        let c = self.batch_codec.trim().to_uppercase();
-        match c.as_str() {
-            "AUTO" | "MJPG" | "DIVX" | "IYUV" | "XVID" => c,
-            _ => "AUTO".to_string(),
+        let last_input = self.config.input_folder.trim().to_string();
+        if !last_input.is_empty() && Path::new(&last_input).is_dir() {
+            self.add_or_select_folder(PathBuf::from(last_input), None, true);
         }
     }
 
     fn append_log(&mut self, level: &str, message: &str) {
         let tag = match level {
-            "INFO" | "warn()" | "error()" | "success()" => level,
+            "INFO" | "WARN" | "ERROR" | "SUCCESS" => level,
             _ => "INFO",
         };
-        if tag == "error()" {
+        if tag == "ERROR" {
             self.log_open = true;
         }
         self.log_entries.push(LogEntry {
@@ -992,84 +1003,152 @@ impl TifToAviApp {
         });
     }
 
-    fn show_info(&mut self, title: &str, message: &str) {
+    fn show_dialog(&mut self, kind: DialogKind, title: &str, message: &str) {
         self.dialog = Some(Dialog {
-            kind: DialogKind::Info,
+            kind,
             title: title.to_string(),
             message: message.to_string(),
         });
     }
 
-    fn show_warn(&mut self, title: &str, message: &str) {
-        self.dialog = Some(Dialog {
-            kind: DialogKind::Warn,
-            title: title.to_string(),
-            message: message.to_string(),
-        });
+    fn selected_item(&self) -> Option<&QueueItem> {
+        let id = self.selected_id?;
+        self.items.iter().find(|i| i.id == id)
     }
 
-    fn parse_fps(raw: &str) -> Result<f64, String> {
-        let fps = raw
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| "帧率 (FPS) 必须是有效数字，例如 30。".to_string())?;
-        if !fps.is_finite() || fps <= 0.0 || fps > 1000.0 {
-            return Err("帧率 (FPS) 必须在 (0, 1000] 范围内。".to_string());
-        }
-        Ok(fps)
+    fn selected_item_index(&self) -> Option<usize> {
+        let id = self.selected_id?;
+        self.items.iter().position(|i| i.id == id)
     }
 
-    fn refresh_duration_estimate(&mut self) {
-        let scan = match &self.current_scan {
-            Some(s) => s,
-            None => return,
-        };
-        let count = scan.frames.len();
-        match Self::parse_fps(&self.fps_text) {
-            Ok(fps) => {
-                let seconds = count as f64 / fps;
-                self.stat_duration = format!("{seconds:.2} 秒");
-            }
-            Err(_) => {
-                self.stat_duration = "FPS 无效".to_string();
+    fn compute_output_path(&self, folder: &Path, explicit_out_dir: Option<&Path>) -> String {
+        let folder_name = folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sequence");
+        if let Some(dir) = explicit_out_dir {
+            if !dir.as_os_str().is_empty() {
+                return dir
+                    .join(format!("{folder_name}_output_video.avi"))
+                    .to_string_lossy()
+                    .to_string();
             }
         }
-    }
-
-    fn clear_scan_summary(&mut self) {
-        self.stat_count = "-".to_string();
-        self.stat_range = "-".to_string();
-        self.stat_missing = "-".to_string();
-        self.stat_resolution = "-".to_string();
-        self.stat_duration = "-".to_string();
-        self.preview_texture = None;
-        self.preview_filename.clear();
-        self.preview_error = None;
-        self.preview_cache.clear();
-        self.preview_cache_order.clear();
-        self.preview_index = 0;
-        self.preview_loading = false;
-        self.pending_preview = None;
-        self.preview_request_token += 1;
-    }
-
-    // ------------------------- Async scanning -------------------------
-
-    fn request_single_scan(&mut self, force_auto_prefix: bool, silent: bool) {
-        let folder = self.input_folder.trim().to_string();
-        if folder.is_empty() || !Path::new(&folder).is_dir() {
-            if !silent {
-                self.show_warn("路径无效", "请先选择有效的输入文件夹。");
-            }
-            return;
-        }
-        if self.output_video.trim().is_empty() {
-            self.output_video = suggest_output_path(Path::new(&folder))
+        if !self.config.output_folder.is_empty()
+            && Path::new(&self.config.output_folder).is_dir()
+            && explicit_out_dir.is_none()
+        {
+            return Path::new(&self.config.output_folder)
+                .join(format!("{folder_name}_output_video.avi"))
                 .to_string_lossy()
                 .to_string();
         }
+        suggest_output_path(folder).to_string_lossy().to_string()
+    }
 
-        let raw_prefix = self.prefix.trim().to_string();
+    /// Add a sequence folder to the queue (or select it if already present) and trigger async scan.
+    fn add_or_select_folder(
+        &mut self,
+        folder: PathBuf,
+        explicit_out_dir: Option<&Path>,
+        silent: bool,
+    ) -> u64 {
+        if let Some(existing) = self.items.iter().find(|i| i.folder_path == folder) {
+            let id = existing.id;
+            self.select_item(id);
+            return id;
+        }
+        let id = self.next_item_id;
+        self.next_item_id += 1;
+        let folder_name = folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sequence")
+            .to_string();
+        let output_video = self.compute_output_path(&folder, explicit_out_dir);
+        self.items.push(QueueItem {
+            id,
+            folder_path: folder,
+            folder_name,
+            prefix: String::new(),
+            output_video,
+            fps_text: self.default_fps_text.clone(),
+            codec: self.default_codec.clone(),
+            resize_to_first: self.default_resize,
+            verify_output: self.default_verify,
+            checked: true,
+            scan: None,
+            scanning: true,
+            scan_error: None,
+            status: ItemStatus::Idle,
+        });
+        if self.items.len() > 1 {
+            self.sidebar_open = true;
+        }
+        if self.selected_id.is_none() || self.items.len() == 1 {
+            self.select_item(id);
+        }
+        self.outcome = None;
+        self.request_item_scan(id, true, silent);
+        id
+    }
+
+    /// Smartly import a folder: if it directly contains TIFs, add it; otherwise scan immediate subfolders.
+    fn import_folder_smart(&mut self, dir: PathBuf) {
+        if self.running || !dir.is_dir() {
+            return;
+        }
+        // Quick check for direct .tif/.tiff files
+        let has_direct_tif = fs::read_dir(&dir)
+            .ok()
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    e.file_type().map(|t| t.is_file()).unwrap_or(false) && {
+                        let lower = e.file_name().to_string_lossy().to_lowercase();
+                        lower.ends_with(".tif") || lower.ends_with(".tiff")
+                    }
+                })
+            })
+            .unwrap_or(false);
+
+        if has_direct_tif {
+            let id = self.add_or_select_folder(dir.clone(), None, false);
+            self.select_item(id);
+            self.config.input_folder = dir.to_string_lossy().to_string();
+            save_config(&self.config, None);
+            return;
+        }
+
+        // Otherwise scan immediate subdirectories asynchronously
+        self.scan_token += 1;
+        let token = self.scan_token;
+        self.importing = true;
+        self.outcome = None;
+        let tx = self.scan_tx.clone();
+        let root_clone = dir.clone();
+        let out_dir = if self.batch_output_dir.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(self.batch_output_dir.trim()))
+        };
+        thread::spawn(move || {
+            let subfolders = scan_batch_root(&root_clone, out_dir.as_deref())
+                .map(|list| list.into_iter().map(|b| b.folder_path).collect())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ScanMsg::SmartImport {
+                token,
+                root: root_clone,
+                subfolders,
+            });
+        });
+    }
+
+    fn request_item_scan(&mut self, item_id: u64, force_auto_prefix: bool, silent: bool) {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) else {
+            return;
+        };
+        let folder = item.folder_path.clone();
+        let raw_prefix = item.prefix.trim().to_string();
         let prefix_arg: Option<String> = if force_auto_prefix || raw_prefix.is_empty() {
             None
         } else if raw_prefix == ALL_PREFIX_LABEL {
@@ -1077,27 +1156,14 @@ impl TifToAviApp {
         } else {
             Some(raw_prefix)
         };
-
-        self.outcome = None;
-        self.single_scan_token += 1;
-        let token = self.single_scan_token;
-        self.single_scanning = true;
-        self.preview_error = None;
-        self.preview_request_token += 1;
-        self.preview_loading = false;
-        self.pending_preview = None;
-
-        let folder_path = PathBuf::from(folder);
+        item.scanning = true;
+        item.scan_error = None;
         let tx = self.scan_tx.clone();
         thread::spawn(move || {
-            let result = (|| -> Result<SingleScanPayload, String> {
-                let scan = scan_tif_folder(&folder_path, prefix_arg.as_deref())
-                    .map_err(|e| e.to_string())?;
-                let preview = read_preview_rgba(&scan.frames[0].filepath, (960, 600)).ok();
-                Ok(SingleScanPayload { scan, preview })
-            })();
-            let _ = tx.send(ScanMsg::Single {
-                token,
+            let result =
+                scan_tif_folder(&folder, prefix_arg.as_deref()).map_err(|e| e.to_string());
+            let _ = tx.send(ScanMsg::ItemScanned {
+                item_id,
                 force_auto_prefix,
                 silent,
                 result,
@@ -1105,225 +1171,44 @@ impl TifToAviApp {
         });
     }
 
-    fn request_batch_scan(&mut self, silent: bool) {
-        let root = self.batch_root.trim().to_string();
-        if root.is_empty() || !Path::new(&root).is_dir() {
-            if !silent {
-                self.show_warn("路径无效", "请先选择有效的批量根目录。");
-            }
+    fn select_item(&mut self, item_id: u64) {
+        if self.selected_id == Some(item_id) && self.preview_item_id == Some(item_id) {
             return;
         }
-        self.outcome = None;
-        self.batch_scan_token += 1;
-        let token = self.batch_scan_token;
-        self.batch_scanning = true;
-        self.batch_scan_error = None;
-
-        let out_dir = if self.batch_output_dir.trim().is_empty() {
-            None
+        self.selected_id = Some(item_id);
+        self.preview_item_id = Some(item_id);
+        self.preview_index = 0;
+        self.preview_error = None;
+        self.pending_preview = None;
+        self.preview_request_token += 1;
+        if let Some(tex) = self.preview_cache.get(&(item_id, 0)) {
+            self.preview_texture = Some(tex.clone());
+            self.preview_loading = false;
         } else {
-            Some(PathBuf::from(self.batch_output_dir.trim()))
-        };
-        let tx = self.scan_tx.clone();
-        let root_for_msg = root.clone();
-        thread::spawn(move || {
-            let result = scan_batch_root(Path::new(&root), out_dir.as_deref())
-                .map_err(|e| e.to_string());
-            let _ = tx.send(ScanMsg::Batch {
-                token,
-                silent,
-                root: root_for_msg,
-                result,
-            });
-        });
-    }
-
-    fn poll_scans(&mut self, ctx: &egui::Context) {
-        let mut messages = Vec::new();
-        while let Ok(msg) = self.scan_rx.try_recv() {
-            messages.push(msg);
-        }
-        for msg in messages {
-            match msg {
-                ScanMsg::Single {
-                    token,
-                    force_auto_prefix,
-                    silent,
-                    result,
-                } => {
-                    if token != self.single_scan_token {
-                        continue;
-                    }
-                    self.single_scanning = false;
-                    match result {
-                        Ok(payload) => {
-                            let scan = payload.scan;
-                            self.detected_prefixes = scan
-                                .detected_prefixes
-                                .iter()
-                                .map(|(p, _)| p.clone())
-                                .collect();
-                            if force_auto_prefix || self.prefix.trim().is_empty() {
-                                self.prefix = if scan.prefix.is_empty() {
-                                    ALL_PREFIX_LABEL.to_string()
-                                } else {
-                                    scan.prefix.clone()
-                                };
-                            }
-
-                            self.stat_count = format!("{} 帧", scan.frames.len());
-                            self.stat_range = format!("{} ~ {}", scan.start_index, scan.end_index);
-                            self.stat_missing = if scan.missing_indices_count > 0 {
-                                format!("{} 个", scan.missing_indices_count)
-                            } else {
-                                "无".to_string()
-                            };
-                            self.stat_resolution = format!("{} × {}", scan.width, scan.height);
-
-                            self.preview_cache.clear();
-                            self.preview_cache_order.clear();
-                            self.preview_index = 0;
-                            self.preview_loading = false;
-                            self.pending_preview = None;
-                            if let Some((w, h, rgba)) = payload.preview {
-                                let image = egui::ColorImage::from_rgba_unmultiplied(
-                                    [w as usize, h as usize],
-                                    &rgba,
-                                );
-                                let texture = ctx.load_texture(
-                                    format!("preview_{token}_0"),
-                                    image,
-                                    egui::TextureOptions::LINEAR,
-                                );
-                                self.insert_preview_cache(0, texture.clone());
-                                self.preview_texture = Some(texture);
-                                self.preview_error = None;
-                            } else {
-                                self.preview_texture = None;
-                                self.preview_error = Some("首帧预览加载失败".to_string());
-                            }
-                            self.preview_filename = scan.frames[0].filename.clone();
-                            self.current_scan = Some(scan.clone());
-                            self.refresh_duration_estimate();
-
-                            if !silent {
-                                let display_prefix = if scan.prefix.is_empty() {
-                                    "全部".to_string()
-                                } else {
-                                    scan.prefix.clone()
-                                };
-                                self.append_log(
-                                    "INFO",
-                                    &format!(
-                                        "扫描完成: {} 帧 | 前缀: '{}' | 尺寸: {}x{}",
-                                        scan.frames.len(),
-                                        display_prefix,
-                                        scan.width,
-                                        scan.height
-                                    ),
-                                );
-                            }
-                        }
-                        Err(msg) => {
-                            self.current_scan = None;
-                            self.clear_scan_summary();
-                            self.preview_error = Some(msg.clone());
-                            if !silent {
-                                self.append_log("error()", &format!("扫描失败: {msg}"));
-                            }
-                        }
-                    }
-                }
-                ScanMsg::Batch {
-                    token,
-                    silent,
-                    root,
-                    result,
-                } => {
-                    if token != self.batch_scan_token {
-                        continue;
-                    }
-                    self.batch_scanning = false;
-                    match result {
-                        Ok(folders) => {
-                            self.batch_scan_error = None;
-                            self.batch_items.clear();
-                            for info in folders {
-                                self.batch_items.push(BatchItem {
-                                    info,
-                                    selected: true,
-                                    status: "待转换".to_string(),
-                                });
-                            }
-                            if !silent {
-                                if !self.batch_items.is_empty() {
-                                    self.append_log(
-                                        "INFO",
-                                        &format!(
-                                            "批量扫描完成，发现 {} 个含 TIF 序列的子文件夹",
-                                            self.batch_items.len()
-                                        ),
-                                    );
-                                } else {
-                                    self.append_log(
-                                        "warn()",
-                                        &format!(
-                                            "目录 {root} 下未发现包含 .tif 文件的直接子文件夹"
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        Err(msg) => {
-                            self.batch_scan_error = Some(msg.clone());
-                            if !silent {
-                                self.append_log("error()", &format!("批量扫描失败: {msg}"));
-                            }
-                        }
-                    }
-                }
-                ScanMsg::FramePreview {
-                    token,
-                    scan_token,
-                    index,
-                    result,
-                } => {
-                    if token != self.preview_request_token || scan_token != self.single_scan_token {
-                        continue;
-                    }
-                    self.preview_loading = false;
-                    match result {
-                        Ok((w, h, rgba)) => {
-                            let image = egui::ColorImage::from_rgba_unmultiplied(
-                                [w as usize, h as usize],
-                                &rgba,
-                            );
-                            let texture = ctx.load_texture(
-                                format!("preview_frame_{index}_{token}"),
-                                image,
-                                egui::TextureOptions::LINEAR,
-                            );
-                            self.insert_preview_cache(index, texture.clone());
-                            self.preview_texture = Some(texture);
-                            self.preview_error = None;
-                        }
-                        Err(msg) => {
-                            self.preview_error = Some(format!("第 {} 帧预览加载失败: {msg}", index + 1));
-                        }
-                    }
-                }
+            self.preview_texture = None;
+            let has_scan = self
+                .items
+                .iter()
+                .find(|i| i.id == item_id)
+                .and_then(|i| i.scan.as_ref())
+                .map(|s| !s.frames.is_empty())
+                .unwrap_or(false);
+            if has_scan {
+                self.request_preview_frame(item_id, 0);
+            } else {
+                self.preview_loading = false;
             }
         }
     }
 
-    fn insert_preview_cache(&mut self, index: usize, texture: egui::TextureHandle) {
-        if !self.preview_cache.contains_key(&index) {
-            self.preview_cache_order.push_back(index);
+    fn insert_preview_cache(&mut self, key: (u64, usize), texture: egui::TextureHandle) {
+        if !self.preview_cache.contains_key(&key) {
+            self.preview_cache_order.push_back(key);
         }
-        self.preview_cache.insert(index, texture);
-        while self.preview_cache_order.len() > 6 {
+        self.preview_cache.insert(key, texture);
+        while self.preview_cache_order.len() > 10 {
             if let Some(old) = self.preview_cache_order.pop_front() {
-                if old == self.preview_index {
+                if self.preview_item_id == Some(old.0) && self.preview_index == old.1 {
                     self.preview_cache_order.push_back(old);
                     break;
                 }
@@ -1332,36 +1217,26 @@ impl TifToAviApp {
         }
     }
 
-    fn update_preview_filename_for_index(&mut self, index: usize) {
-        if let Some(scan) = &self.current_scan {
-            if let Some(frame) = scan.frames.get(index) {
-                self.preview_filename = frame.filename.clone();
-            }
-        }
-    }
-
-    fn request_preview_frame(&mut self, index: usize) {
-        let scan = match &self.current_scan {
-            Some(scan) => scan,
-            None => return,
+    fn request_preview_frame(&mut self, item_id: u64, index: usize) {
+        let Some(item) = self.items.iter().find(|i| i.id == item_id) else {
+            return;
         };
-        let frame = match scan.frames.get(index) {
-            Some(frame) => frame,
-            None => return,
+        let Some(scan) = &item.scan else {
+            return;
+        };
+        let Some(frame) = scan.frames.get(index) else {
+            return;
         };
         let path = frame.filepath.clone();
-        let scan_token = self.single_scan_token;
         self.preview_request_token += 1;
         let token = self.preview_request_token;
         self.preview_loading = true;
         let tx = self.scan_tx.clone();
         thread::spawn(move || {
-            let result = read_preview_rgba(&path, (960, 600))
-                .map(|(w, h, rgba)| (w, h, rgba))
-                .map_err(|e| e.to_string());
+            let result = read_preview_rgba(&path, (1080, 720)).map_err(|e| e.to_string());
             let _ = tx.send(ScanMsg::FramePreview {
                 token,
-                scan_token,
+                item_id,
                 index,
                 result,
             });
@@ -1369,76 +1244,79 @@ impl TifToAviApp {
     }
 
     fn schedule_preview_frame(&mut self, index: usize) {
-        let scan = match &self.current_scan {
-            Some(scan) => scan,
-            None => return,
+        let Some(item_id) = self.selected_id else {
+            return;
         };
-        if scan.frames.is_empty() {
+        let count = self
+            .items
+            .iter()
+            .find(|i| i.id == item_id)
+            .and_then(|i| i.scan.as_ref())
+            .map(|s| s.frames.len())
+            .unwrap_or(0);
+        if count == 0 {
             return;
         }
-        let index = index.min(scan.frames.len() - 1);
+        let index = index.min(count - 1);
         self.preview_index = index;
-        self.update_preview_filename_for_index(index);
         self.pending_preview = None;
         self.preview_request_token += 1;
-        if let Some(texture) = self.preview_cache.get(&index) {
+        if let Some(texture) = self.preview_cache.get(&(item_id, index)) {
             self.preview_texture = Some(texture.clone());
             self.preview_loading = false;
             self.preview_error = None;
         } else {
             self.preview_loading = true;
-            self.pending_preview = Some((index, Instant::now()));
+            self.pending_preview = Some((item_id, index, Instant::now()));
         }
     }
 
     fn step_preview_frame(&mut self, delta: i64) {
         let count = self
-            .current_scan
-            .as_ref()
-            .map(|scan| scan.frames.len())
+            .selected_item()
+            .and_then(|i| i.scan.as_ref())
+            .map(|s| s.frames.len())
             .unwrap_or(0);
         if count == 0 {
             return;
         }
-        let current = self.preview_index as i64;
-        let next = (current + delta).clamp(0, count as i64 - 1) as usize;
+        let next = (self.preview_index as i64 + delta).clamp(0, count as i64 - 1) as usize;
         if next != self.preview_index {
             self.schedule_preview_frame(next);
         }
     }
 
-    // ------------------------- File dialog helpers -------------------------
+    // ------------------------- File Dialogs -------------------------
 
-    fn browse_input_folder(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("选择 TIF 图像序列文件夹");
-        let initial = self.input_folder.trim();
-        if !initial.is_empty() && Path::new(initial).is_dir() {
-            dialog = dialog.set_directory(initial);
+    fn browse_add_folder(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("选择 TIF 序列文件夹或批量根目录");
+        let initial = self
+            .selected_item()
+            .map(|i| i.folder_path.clone())
+            .or_else(|| {
+                let p = PathBuf::from(self.config.input_folder.trim());
+                if p.is_dir() {
+                    Some(p)
+                } else {
+                    None
+                }
+            });
+        if let Some(dir) = initial {
+            if dir.is_dir() {
+                dialog = dialog.set_directory(dir);
+            }
         }
         if let Some(chosen) = dialog.pick_folder() {
-            self.input_folder = chosen.to_string_lossy().to_string();
-            let folder_name = chosen
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("sequence")
-                .to_string();
-            self.output_video = if !self.config.output_folder.is_empty()
-                && Path::new(&self.config.output_folder).is_dir()
-            {
-                Path::new(&self.config.output_folder)
-                    .join(format!("{folder_name}_output_video.avi"))
-                    .to_string_lossy()
-                    .to_string()
-            } else {
-                suggest_output_path(&chosen).to_string_lossy().to_string()
-            };
-            self.prefix.clear();
-            self.request_single_scan(true, false);
+            self.import_folder_smart(chosen);
         }
     }
 
-    fn browse_output_video(&mut self) {
-        let current = self.output_video.trim().to_string();
+    fn browse_output_video_for_selected(&mut self) {
+        let Some(idx) = self.selected_item_index() else {
+            return;
+        };
+        let current = self.items[idx].output_video.trim().to_string();
+        let folder = self.items[idx].folder_path.clone();
         let mut dialog = rfd::FileDialog::new()
             .set_title("保存 AVI 视频文件")
             .add_filter("AVI 视频文件", &["avi"])
@@ -1446,12 +1324,7 @@ impl TifToAviApp {
         let initial_dir = if !current.is_empty() {
             Path::new(&current).parent().map(|p| p.to_path_buf())
         } else {
-            let in_dir = Path::new(self.input_folder.trim());
-            if in_dir.is_dir() {
-                in_dir.parent().map(|p| p.to_path_buf())
-            } else {
-                None
-            }
+            folder.parent().map(|p| p.to_path_buf())
         };
         if let Some(dir) = initial_dir {
             if dir.is_dir() {
@@ -1469,214 +1342,385 @@ impl TifToAviApp {
         };
         dialog = dialog.set_file_name(initial_file);
         if let Some(chosen) = dialog.save_file() {
-            self.output_video = chosen.to_string_lossy().to_string();
+            self.items[idx].output_video = chosen.to_string_lossy().to_string();
             self.outcome = None;
         }
     }
 
-    fn browse_batch_root(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("选择批量处理根目录");
-        let initial = self.batch_root.trim();
-        if !initial.is_empty() && Path::new(initial).is_dir() {
-            dialog = dialog.set_directory(initial);
-        }
-        if let Some(chosen) = dialog.pick_folder() {
-            self.batch_root = chosen.to_string_lossy().to_string();
-            self.request_batch_scan(false);
-        }
-    }
-
-    fn browse_batch_output(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("选择批量输出目录");
-        let initial = if !self.batch_output_dir.trim().is_empty() {
-            self.batch_output_dir.trim().to_string()
-        } else {
-            self.batch_root.trim().to_string()
-        };
-        if !initial.is_empty() && Path::new(&initial).is_dir() {
-            dialog = dialog.set_directory(initial);
+    fn browse_batch_output_dir(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("选择批量默认输出目录");
+        if !self.batch_output_dir.trim().is_empty() && Path::new(self.batch_output_dir.trim()).is_dir() {
+            dialog = dialog.set_directory(self.batch_output_dir.trim());
         }
         if let Some(chosen) = dialog.pick_folder() {
             self.batch_output_dir = chosen.to_string_lossy().to_string();
-            self.outcome = None;
-            if !self.batch_root.trim().is_empty() && Path::new(self.batch_root.trim()).is_dir() {
-                self.request_batch_scan(true);
-            }
+            self.config.batch_output_dir = self.batch_output_dir.clone();
+            save_config(&self.config, None);
         }
     }
 
-    fn handle_dropped_folder(&mut self, dir: PathBuf) {
-        if self.running.is_some() {
+    fn apply_selected_settings_to_all(&mut self) {
+        let Some(sel) = self.selected_item().cloned() else {
             return;
+        };
+        for item in &mut self.items {
+            item.fps_text = sel.fps_text.clone();
+            item.codec = sel.codec.clone();
+            item.resize_to_first = sel.resize_to_first;
+            item.verify_output = sel.verify_output;
         }
-        match self.tab {
-            Tab::Single => {
-                self.input_folder = dir.to_string_lossy().to_string();
-                self.output_video = suggest_output_path(&dir).to_string_lossy().to_string();
-                self.prefix.clear();
-                self.request_single_scan(true, false);
-            }
-            Tab::Batch => {
-                self.batch_root = dir.to_string_lossy().to_string();
-                self.request_batch_scan(false);
-            }
-        }
-    }
-
-    // ------------------------- Conversions -------------------------
-
-    fn save_preferences_single(
-        &mut self,
-        input_folder: &str,
-        output_folder: &str,
-        fps: f64,
-        codec: &str,
-        resize_to_first: bool,
-        verify_output: bool,
-    ) {
-        self.config.input_folder = input_folder.to_string();
-        self.config.output_folder = output_folder.to_string();
-        self.config.fps = fps;
-        self.config.codec = codec.to_string();
-        self.config.resize_to_first = resize_to_first;
-        self.config.verify_output = verify_output;
-        save_config(&self.config, None);
-    }
-
-    fn save_preferences_batch(
-        &mut self,
-        batch_root: &str,
-        batch_output_dir: &str,
-        fps: f64,
-        codec: &str,
-        resize_to_first: bool,
-        verify_output: bool,
-    ) {
-        self.config.batch_root = batch_root.to_string();
-        self.config.batch_output_dir = batch_output_dir.to_string();
-        self.config.fps = fps;
-        self.config.codec = codec.to_string();
-        self.config.resize_to_first = resize_to_first;
-        self.config.verify_output = verify_output;
-        save_config(&self.config, None);
-    }
-
-    fn begin_job(&mut self, job: ActiveJob, progress_text: &str) {
-        self.cancel_flag.store(false, Ordering::SeqCst);
-        self.progress = 0.0;
-        self.progress_text = progress_text.to_string();
-        self.running = Some(job);
-        self.job_start = Some(Instant::now());
+        self.default_fps_text = sel.fps_text;
+        self.default_codec = sel.codec;
+        self.default_resize = sel.resize_to_first;
+        self.default_verify = sel.verify_output;
         self.outcome = None;
+        self.append_log("INFO", "已将当前序列的帧率、编码与校验设置应用到队列全部项目");
     }
 
-    fn start_single_conversion(&mut self) {
-        if self.running.is_some() {
-            return;
-        }
-        let input_folder = self.input_folder.trim().to_string();
-        if input_folder.is_empty() || !Path::new(&input_folder).is_dir() {
-            self.show_warn("参数错误", "请选择有效的输入文件夹。");
-            return;
-        }
+    // ------------------------- Polling -------------------------
 
-        let mut output_video = self.output_video.trim().to_string();
-        if output_video.is_empty() {
-            output_video = suggest_output_path(Path::new(&input_folder))
-                .to_string_lossy()
-                .to_string();
-            self.output_video = output_video.clone();
+    fn poll_scans(&mut self, ctx: &egui::Context) {
+        let mut msgs = Vec::new();
+        while let Ok(m) = self.scan_rx.try_recv() {
+            msgs.push(m);
         }
-        if !output_video.to_lowercase().ends_with(".avi") {
-            output_video.push_str(".avi");
-            self.output_video = output_video.clone();
-        }
-
-        let fps = match Self::parse_fps(&self.fps_text) {
-            Ok(v) => v,
-            Err(e) => {
-                self.show_warn("参数错误", &e);
-                return;
+        for msg in msgs {
+            match msg {
+                ScanMsg::SmartImport {
+                    token,
+                    root,
+                    subfolders,
+                } => {
+                    if token != self.scan_token {
+                        continue;
+                    }
+                    self.importing = false;
+                    match subfolders {
+                        Ok(paths) if !paths.is_empty() => {
+                            let out_dir = if self.batch_output_dir.trim().is_empty() {
+                                Some(root.clone())
+                            } else {
+                                Some(PathBuf::from(self.batch_output_dir.trim()))
+                            };
+                            let mut first_id = None;
+                            for p in paths {
+                                let id = self.add_or_select_folder(p, out_dir.as_deref(), true);
+                                if first_id.is_none() {
+                                    first_id = Some(id);
+                                }
+                            }
+                            self.sidebar_open = true;
+                            if let Some(id) = first_id {
+                                self.select_item(id);
+                            }
+                            self.config.batch_root = root.to_string_lossy().to_string();
+                            save_config(&self.config, None);
+                            self.append_log(
+                                "INFO",
+                                &format!("已从 {} 导入 {} 个子序列到队列", root.display(), self.items.len()),
+                            );
+                        }
+                        Ok(_) => {
+                            self.append_log(
+                                "WARN",
+                                &format!("目录 {} 下未找到 .tif/.tiff 序列或含序列的子文件夹", root.display()),
+                            );
+                            self.show_dialog(
+                                DialogKind::Warn,
+                                "未找到 TIF 序列",
+                                &format!("目录 {} 及其直接子文件夹下未发现 .tif/.tiff 文件。", root.display()),
+                            );
+                        }
+                        Err(err) => {
+                            self.append_log("ERROR", &format!("目录扫描失败: {err}"));
+                            self.show_dialog(DialogKind::Error, "扫描失败", &err);
+                        }
+                    }
+                }
+                ScanMsg::ItemScanned {
+                    item_id,
+                    force_auto_prefix,
+                    silent,
+                    result,
+                } => {
+                    let Some(idx) = self.items.iter().position(|i| i.id == item_id) else {
+                        continue;
+                    };
+                    self.items[idx].scanning = false;
+                    match result {
+                        Ok(scan) => {
+                            if force_auto_prefix || self.items[idx].prefix.trim().is_empty() {
+                                self.items[idx].prefix = if scan.prefix.is_empty() {
+                                    ALL_PREFIX_LABEL.to_string()
+                                } else {
+                                    scan.prefix.clone()
+                                };
+                            }
+                            self.items[idx].scan_error = None;
+                            if !silent {
+                                let disp = if scan.prefix.is_empty() {
+                                    "全部"
+                                } else {
+                                    scan.prefix.as_str()
+                                };
+                                self.append_log(
+                                    "INFO",
+                                    &format!(
+                                        "[{}] 扫描完成: {} 帧 | 前缀 '{}' | {}×{}",
+                                        self.items[idx].folder_name,
+                                        scan.frames.len(),
+                                        disp,
+                                        scan.width,
+                                        scan.height
+                                    ),
+                                );
+                            }
+                            self.items[idx].scan = Some(scan);
+                            if self.selected_id == Some(item_id) {
+                                // Invalidate stale cached frames for this item
+                                self.preview_cache.retain(|&(id, _), _| id != item_id);
+                                self.preview_cache_order.retain(|&(id, _)| id != item_id);
+                                self.preview_index = 0;
+                                self.preview_texture = None;
+                                self.preview_error = None;
+                                self.request_preview_frame(item_id, 0);
+                            }
+                        }
+                        Err(err) => {
+                            self.items[idx].scan = None;
+                            self.items[idx].scan_error = Some(err.clone());
+                            if self.selected_id == Some(item_id) {
+                                self.preview_texture = None;
+                                self.preview_error = Some(err.clone());
+                            }
+                            if !silent {
+                                self.append_log(
+                                    "ERROR",
+                                    &format!("[{}] 扫描失败: {err}", self.items[idx].folder_name),
+                                );
+                            }
+                        }
+                    }
+                }
+                ScanMsg::FramePreview {
+                    token,
+                    item_id,
+                    index,
+                    result,
+                } => {
+                    if token != self.preview_request_token || self.selected_id != Some(item_id) {
+                        continue;
+                    }
+                    self.preview_loading = false;
+                    match result {
+                        Ok((w, h, rgba)) => {
+                            let img = egui::ColorImage::from_rgba_unmultiplied(
+                                [w as usize, h as usize],
+                                &rgba,
+                            );
+                            let tex = ctx.load_texture(
+                                format!("vp_{item_id}_{index}_{token}"),
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.insert_preview_cache((item_id, index), tex.clone());
+                            self.preview_texture = Some(tex);
+                            self.preview_error = None;
+                        }
+                        Err(msg) => {
+                            self.preview_error = Some(format!("第 {} 帧预览失败: {msg}", index + 1));
+                        }
+                    }
+                }
             }
-        };
+        }
+    }
 
-        let codec = self.effective_codec();
-        let resize_flag = self.resize_to_first;
-        let verify_flag = self.verify_output;
-        let prefix = self.effective_prefix();
-
-        let options = ConversionOptions {
-            input_folder: input_folder.clone(),
-            output_video: output_video.clone(),
-            prefix,
-            fps,
-            codec: codec.clone(),
-            resize_to_first: resize_flag,
-            verify_output: verify_flag,
-        };
-
-        let abs_output = if Path::new(&output_video).is_absolute() {
-            PathBuf::from(&output_video)
-        } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(&output_video)
-        };
-        let output_folder = abs_output
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        self.save_preferences_single(
-            &input_folder,
-            &output_folder,
-            fps,
-            &codec,
-            resize_flag,
-            verify_flag,
-        );
-
-        self.begin_job(ActiveJob::Single, "正在准备转换...");
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        let cancel = self.cancel_flag.clone();
-
-        let handle = thread::spawn(move || {
-            let tx_log = tx.clone();
-            let log_cb = move |level: &str, message: &str| {
-                let _ = tx_log.send(WorkerMsg::Log {
-                    level: level.to_string(),
-                    message: message.to_string(),
-                });
-            };
-            let tx_progress = tx.clone();
-            let progress_cb = move |current: usize, total: usize, filename: &str| {
-                let _ = tx_progress.send(WorkerMsg::Progress {
+    fn poll_worker(&mut self) {
+        let mut msgs = Vec::new();
+        if let Some(rx) = &self.rx {
+            while let Ok(m) = rx.try_recv() {
+                msgs.push(m);
+            }
+        }
+        for msg in msgs {
+            match msg {
+                WorkerMsg::Log { level, message } => self.append_log(&level, &message),
+                WorkerMsg::ItemStatus { item_id, status } => {
+                    if let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) {
+                        item.status = status;
+                    }
+                }
+                WorkerMsg::Progress {
+                    item_id,
+                    job_index,
+                    total_jobs,
                     current,
                     total,
-                    filename: filename.to_string(),
-                });
-            };
-            match convert_tif_to_avi(&options, progress_cb, log_cb, Some(cancel)) {
-                Ok(result) => {
-                    let _ = tx.send(WorkerMsg::SingleDone(result));
+                    label,
+                } => {
+                    let frac = if total > 0 {
+                        current as f64 / total as f64
+                    } else {
+                        0.0
+                    };
+                    let overall = if total_jobs > 0 {
+                        ((job_index.saturating_sub(1) as f64 + frac) / total_jobs as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    let elapsed = self
+                        .job_start
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    let eta = if overall > 1.0 {
+                        elapsed * (100.0 - overall) / overall
+                    } else {
+                        0.0
+                    };
+                    self.progress = overall as f32;
+                    if total_jobs == 1 {
+                        self.progress_text = format!(
+                            "{current}/{total} 帧 · 已用 {} · 剩余约 {} · {label}",
+                            format_duration(elapsed),
+                            format_duration(eta)
+                        );
+                    } else {
+                        self.progress_text = format!(
+                            "队列 {job_index}/{total_jobs} · {current}/{total} 帧 · 剩余约 {} · {label}",
+                            format_duration(eta)
+                        );
+                    }
+                    if let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) {
+                        item.status = ItemStatus::Running((frac * 100.0) as f32);
+                    }
                 }
-                Err(ConvertError::Cancelled(msg)) => {
-                    let _ = tx.send(WorkerMsg::Cancelled(msg));
+                WorkerMsg::JobFinished {
+                    succeeded,
+                    failed,
+                    total_jobs,
+                    last_video,
+                    last_dir,
+                    detail,
+                } => {
+                    self.finish_worker();
+                    self.progress = 100.0;
+                    if failed > 0 {
+                        self.log_open = true;
+                    }
+                    self.outcome = Some(Outcome {
+                        succeeded,
+                        failed,
+                        total_jobs,
+                        last_video,
+                        last_dir,
+                        detail,
+                    });
                 }
-                Err(err) => {
-                    let _ = tx.send(WorkerMsg::Error(err.to_string()));
+                WorkerMsg::Cancelled(msg) => {
+                    self.finish_worker();
+                    self.append_log("WARN", &msg);
+                    self.outcome = None;
+                    self.progress_text.clear();
                 }
             }
-        });
-        self.worker = Some(handle);
+        }
     }
 
-    fn launch_batch(&mut self, jobs: Vec<(usize, ConversionOptions)>) {
+    // ------------------------- Conversion Execution -------------------------
+
+    fn start_export(&mut self, retry_failed_only: bool) {
+        if self.running {
+            return;
+        }
+        let target_ids: Vec<u64> = self
+            .items
+            .iter()
+            .filter(|item| {
+                if retry_failed_only {
+                    matches!(item.status, ItemStatus::Failed(_))
+                } else {
+                    item.checked && item.scan.is_some()
+                }
+            })
+            .map(|i| i.id)
+            .collect();
+
+        if target_ids.is_empty() {
+            self.show_dialog(
+                DialogKind::Warn,
+                "没有可导出的序列",
+                if retry_failed_only {
+                    "当前队列中没有失败的任务。"
+                } else {
+                    "请先添加并勾选至少一个有效的 TIF 图像序列。"
+                },
+            );
+            return;
+        }
+
+        let mut jobs: Vec<(u64, String, ConversionOptions)> = Vec::new();
+        for id in &target_ids {
+            let Some(pos) = self.items.iter().position(|i| i.id == *id) else {
+                continue;
+            };
+            let folder_name = self.items[pos].folder_name.clone();
+            let fps = match parse_fps(&self.items[pos].fps_text) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.show_dialog(
+                        DialogKind::Warn,
+                        "参数错误",
+                        &format!("[{folder_name}] {e}"),
+                    );
+                    return;
+                }
+            };
+            let item = &mut self.items[pos];
+            let mut out = item.output_video.trim().to_string();
+            if out.is_empty() {
+                out = suggest_output_path(&item.folder_path)
+                    .to_string_lossy()
+                    .to_string();
+            }
+            if !out.to_lowercase().ends_with(".avi") {
+                out.push_str(".avi");
+            }
+            item.output_video = out.clone();
+            item.status = ItemStatus::Queued;
+            let opts = ConversionOptions {
+                input_folder: item.folder_path.to_string_lossy().to_string(),
+                output_video: out,
+                prefix: item.effective_prefix(),
+                fps,
+                codec: item.effective_codec(),
+                resize_to_first: item.resize_to_first,
+                verify_output: item.verify_output,
+            };
+            jobs.push((*id, item.folder_name.clone(), opts));
+        }
+
+        // Persist last used parameters
+        if let Some((_, _, first_opts)) = jobs.first() {
+            self.config.input_folder = first_opts.input_folder.clone();
+            if let Some(parent) = Path::new(&first_opts.output_video).parent() {
+                self.config.output_folder = parent.to_string_lossy().to_string();
+            }
+            self.config.fps = first_opts.fps;
+            self.config.codec = first_opts.codec.clone();
+            self.config.resize_to_first = first_opts.resize_to_first;
+            self.config.verify_output = first_opts.verify_output;
+            save_config(&self.config, None);
+        }
+
         let total_jobs = jobs.len();
-        self.begin_job(
-            ActiveJob::Batch,
-            &format!("正在批量转换（共 {total_jobs} 个任务）..."),
-        );
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.running = true;
+        self.progress = 0.0;
+        self.progress_text = format!("准备导出 {total_jobs} 个序列...");
+        self.job_start = Some(Instant::now());
+        self.outcome = None;
+
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         let cancel = self.cancel_flag.clone();
@@ -1684,31 +1728,27 @@ impl TifToAviApp {
         let handle = thread::spawn(move || {
             let mut succeeded = 0usize;
             let mut failed = 0usize;
+            let mut last_video = String::new();
+            let mut last_dir = String::new();
+            let mut summary_lines: Vec<String> = Vec::new();
 
-            for (job_pos, (item_idx, options)) in jobs.into_iter().enumerate() {
-                let job_idx = job_pos + 1;
+            for (pos, (item_id, name, options)) in jobs.into_iter().enumerate() {
+                let job_index = pos + 1;
                 if cancel.load(Ordering::SeqCst) {
-                    let _ = tx.send(WorkerMsg::BatchItemStatus {
-                        index: item_idx,
-                        status: "已取消".to_string(),
+                    let _ = tx.send(WorkerMsg::ItemStatus {
+                        item_id,
+                        status: ItemStatus::Cancelled,
                     });
-                    break;
+                    let _ = tx.send(WorkerMsg::Cancelled("导出已被用户取消".to_string()));
+                    return;
                 }
-
-                let folder_name = Path::new(options.input_folder.trim())
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                let _ = tx.send(WorkerMsg::BatchItemStatus {
-                    index: item_idx,
-                    status: "转换中...".to_string(),
+                let _ = tx.send(WorkerMsg::ItemStatus {
+                    item_id,
+                    status: ItemStatus::Running(0.0),
                 });
                 let _ = tx.send(WorkerMsg::Log {
                     level: "INFO".to_string(),
-                    message: format!(
-                        "=== 批量任务 ({job_idx}/{total_jobs}): {folder_name} ==="
-                    ),
+                    message: format!("=== 开始导出 ({job_index}/{total_jobs}): {name} ==="),
                 });
 
                 let tx_log = tx.clone();
@@ -1718,347 +1758,101 @@ impl TifToAviApp {
                         message: message.to_string(),
                     });
                 };
-                let tx_progress = tx.clone();
-                let label_folder = folder_name.clone();
-                let progress_cb = move |current: usize, total: usize, filename: &str| {
-                    let _ = tx_progress.send(WorkerMsg::BatchProgress {
-                        item_index: item_idx,
-                        job_index: job_idx,
+                let tx_prog = tx.clone();
+                let name_clone = name.clone();
+                let prog_cb = move |current: usize, total: usize, filename: &str| {
+                    let _ = tx_prog.send(WorkerMsg::Progress {
+                        item_id,
+                        job_index,
                         total_jobs,
                         current,
                         total,
-                        label: format!("{label_folder} / {filename}"),
+                        label: format!("{name_clone} / {filename}"),
                     });
                 };
 
-                match convert_tif_to_avi(&options, progress_cb, log_cb, Some(cancel.clone())) {
-                    Ok(_) => {
+                match convert_tif_to_avi(&options, prog_cb, log_cb, Some(cancel.clone())) {
+                    Ok(res) => {
                         succeeded += 1;
-                        let _ = tx.send(WorkerMsg::BatchItemStatus {
-                            index: item_idx,
-                            status: "已完成".to_string(),
+                        last_video = res.output_video.clone();
+                        last_dir = Path::new(&res.output_video)
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        summary_lines.push(format!(
+                            "✓ {name}: {} 帧（跳过 {}）· {}×{} · {} FPS · {} · {:.2} MB\n  → {}",
+                            res.added_frames,
+                            res.skipped_frames,
+                            res.width,
+                            res.height,
+                            format_fps_value(res.fps),
+                            res.codec_used,
+                            res.file_size_bytes as f64 / (1024.0 * 1024.0),
+                            res.output_video
+                        ));
+                        let _ = tx.send(WorkerMsg::ItemStatus {
+                            item_id,
+                            status: ItemStatus::Done(res),
                         });
                     }
                     Err(ConvertError::Cancelled(_)) => {
-                        let _ = tx.send(WorkerMsg::BatchItemStatus {
-                            index: item_idx,
-                            status: "已取消".to_string(),
+                        let _ = tx.send(WorkerMsg::ItemStatus {
+                            item_id,
+                            status: ItemStatus::Cancelled,
                         });
-                        let _ = tx.send(WorkerMsg::Cancelled(
-                            "批量转换已被用户取消".to_string(),
-                        ));
+                        let _ = tx.send(WorkerMsg::Cancelled("导出已被用户取消".to_string()));
                         return;
                     }
                     Err(err) => {
                         failed += 1;
-                        let _ = tx.send(WorkerMsg::BatchItemStatus {
-                            index: item_idx,
-                            status: "失败".to_string(),
+                        let msg = err.to_string();
+                        summary_lines.push(format!("✗ {name}: 失败 - {msg}"));
+                        let _ = tx.send(WorkerMsg::ItemStatus {
+                            item_id,
+                            status: ItemStatus::Failed(msg.clone()),
                         });
                         let _ = tx.send(WorkerMsg::Log {
-                            level: "error()".to_string(),
-                            message: format!("[{folder_name}] 转换失败: {err}"),
+                            level: "ERROR".to_string(),
+                            message: format!("[{name}] 导出失败: {msg}"),
                         });
                     }
                 }
             }
 
-            let _ = tx.send(WorkerMsg::BatchDone {
+            let detail = summary_lines.join("\n\n");
+            let _ = tx.send(WorkerMsg::JobFinished {
                 succeeded,
                 failed,
                 total_jobs,
+                last_video,
+                last_dir,
+                detail,
             });
         });
+
         self.worker = Some(handle);
     }
 
-    fn start_batch_conversion(&mut self) {
-        if self.running.is_some() {
-            return;
-        }
-        let fps = match Self::parse_fps(&self.batch_fps_text) {
-            Ok(v) => v,
-            Err(e) => {
-                self.show_warn("参数错误", &e);
-                return;
-            }
-        };
-        let selected_indices: Vec<usize> = self
-            .batch_items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.selected)
-            .map(|(idx, _)| idx)
-            .collect();
-        if selected_indices.is_empty() {
-            self.show_warn("无选中项", "请先扫描并在队列中勾选至少一个子文件夹。");
-            return;
-        }
-
-        let codec = self.effective_batch_codec();
-        let resize_flag = self.batch_resize;
-        let verify_flag = self.batch_verify;
-        let out_dir = if self.batch_output_dir.trim().is_empty() {
-            self.batch_root.trim().to_string()
-        } else {
-            self.batch_output_dir.trim().to_string()
-        };
-        self.last_batch_output_dir = out_dir.clone();
-
-        let batch_root_s = self.batch_root.trim().to_string();
-        let batch_out_s = self.batch_output_dir.trim().to_string();
-        self.save_preferences_batch(
-            &batch_root_s,
-            &batch_out_s,
-            fps,
-            &codec,
-            resize_flag,
-            verify_flag,
-        );
-
-        let mut jobs: Vec<(usize, ConversionOptions)> = Vec::new();
-        for &idx in &selected_indices {
-            if let Some(item) = self.batch_items.get_mut(idx) {
-                item.status = "排队中".to_string();
-                jobs.push((
-                    idx,
-                    ConversionOptions {
-                        input_folder: item.info.folder_path.to_string_lossy().to_string(),
-                        output_video: item.info.output_path.to_string_lossy().to_string(),
-                        prefix: item.info.prefix.clone(),
-                        fps,
-                        codec: codec.clone(),
-                        resize_to_first: resize_flag,
-                        verify_output: verify_flag,
-                    },
-                ));
-            }
-        }
-        self.launch_batch(jobs);
-    }
-
-    fn retry_failed_batch(&mut self) {
-        if self.running.is_some() {
-            return;
-        }
-        let failed_indices: Vec<usize> = self
-            .batch_items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.status == "失败")
-            .map(|(idx, _)| idx)
-            .collect();
-        if failed_indices.is_empty() {
-            self.show_info("提示", "没有失败的任务需要重试。");
-            return;
-        }
-        let fps = match Self::parse_fps(&self.batch_fps_text) {
-            Ok(v) => v,
-            Err(e) => {
-                self.show_warn("参数错误", &e);
-                return;
-            }
-        };
-        let codec = self.effective_batch_codec();
-        let resize_flag = self.batch_resize;
-        let verify_flag = self.batch_verify;
-
-        let mut jobs: Vec<(usize, ConversionOptions)> = Vec::new();
-        for &idx in &failed_indices {
-            if let Some(item) = self.batch_items.get_mut(idx) {
-                item.status = "排队中".to_string();
-                jobs.push((
-                    idx,
-                    ConversionOptions {
-                        input_folder: item.info.folder_path.to_string_lossy().to_string(),
-                        output_video: item.info.output_path.to_string_lossy().to_string(),
-                        prefix: item.info.prefix.clone(),
-                        fps,
-                        codec: codec.clone(),
-                        resize_to_first: resize_flag,
-                        verify_output: verify_flag,
-                    },
-                ));
-            }
-        }
-        self.launch_batch(jobs);
-    }
-
-    fn cancel_conversion(&mut self) {
-        if self.running.is_none() {
+    fn cancel_export(&mut self) {
+        if !self.running {
             return;
         }
         self.cancel_flag.store(true, Ordering::SeqCst);
         self.progress_text = "正在取消，等待当前帧安全退出...".to_string();
-        self.append_log("warn()", "已请求取消转换，正在清理临时文件...");
-        self.log_open = true;
+        self.append_log("WARN", "已请求取消导出，正在清理临时文件...");
     }
 
     fn finish_worker(&mut self) {
-        self.running = None;
+        self.running = false;
         self.rx = None;
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
     }
 
-    fn poll_worker(&mut self) {
-        let mut messages = Vec::new();
-        if let Some(rx) = &self.rx {
-            while let Ok(msg) = rx.try_recv() {
-                messages.push(msg);
-            }
-        }
-        for msg in messages {
-            self.handle_worker_message(msg);
-        }
-    }
-
-    fn handle_worker_message(&mut self, msg: WorkerMsg) {
-        match msg {
-            WorkerMsg::Log { level, message } => {
-                self.append_log(&level, &message);
-            }
-            WorkerMsg::Progress {
-                current,
-                total,
-                filename,
-            } => {
-                let pct = if total > 0 {
-                    current as f64 / total as f64 * 100.0
-                } else {
-                    0.0
-                };
-                let elapsed = self
-                    .job_start
-                    .map(|t| t.elapsed().as_secs_f64())
-                    .unwrap_or(0.0);
-                let eta = if current > 0 {
-                    elapsed / current as f64 * (total.saturating_sub(current)) as f64
-                } else {
-                    0.0
-                };
-                self.progress = pct as f32;
-                self.progress_text = format!(
-                    "{current} / {total} 帧 · 已用 {} · 剩余约 {} · {filename}",
-                    format_duration(elapsed),
-                    format_duration(eta)
-                );
-            }
-            WorkerMsg::BatchProgress {
-                item_index,
-                job_index,
-                total_jobs,
-                current,
-                total,
-                label,
-            } => {
-                let job_frac = if total > 0 {
-                    current as f64 / total as f64
-                } else {
-                    0.0
-                };
-                let overall_pct = if total_jobs > 0 {
-                    ((job_index.saturating_sub(1) as f64 + job_frac) / total_jobs as f64) * 100.0
-                } else {
-                    0.0
-                };
-                let elapsed = self
-                    .job_start
-                    .map(|t| t.elapsed().as_secs_f64())
-                    .unwrap_or(0.0);
-                self.progress = overall_pct as f32;
-                self.progress_text = format!(
-                    "任务 {job_index}/{total_jobs} · 帧 {current}/{total} · 已用 {} · {label}",
-                    format_duration(elapsed)
-                );
-                if let Some(item) = self.batch_items.get_mut(item_index) {
-                    item.status = format!("转换中 {:.0}%", job_frac * 100.0);
-                }
-            }
-            WorkerMsg::BatchItemStatus { index, status } => {
-                if let Some(item) = self.batch_items.get_mut(index) {
-                    item.status = status;
-                }
-            }
-            WorkerMsg::SingleDone(result) => {
-                self.finish_worker();
-                self.progress = 100.0;
-                self.last_output_video = result.output_video.clone();
-                let detail = format!(
-                    "视频已成功生成！\n\n输出文件: {}\n编码器: {}\n写入帧数: {}（跳过 {}）\n分辨率: {}×{} | FPS: {}\n视频时长: {:.2} 秒\n文件大小: {:.2} MB",
-                    result.output_video,
-                    result.codec_used,
-                    result.added_frames,
-                    result.skipped_frames,
-                    result.width,
-                    result.height,
-                    format_fps_display(result.fps),
-                    result.duration_seconds,
-                    result.file_size_bytes as f64 / (1024.0 * 1024.0)
-                );
-                self.outcome = Some(Outcome {
-                    kind: OutcomeKind::SingleDone,
-                    main: format!(
-                        "转换完成 · {:.1} MB",
-                        result.file_size_bytes as f64 / (1024.0 * 1024.0)
-                    ),
-                    detail,
-                    output_video: result.output_video.clone(),
-                    batch_output_dir: String::new(),
-                    failed_count: 0,
-                });
-            }
-            WorkerMsg::BatchDone {
-                succeeded,
-                failed,
-                total_jobs,
-            } => {
-                self.finish_worker();
-                self.progress = 100.0;
-                let main = if failed > 0 {
-                    format!("批量完成 · 成功 {succeeded} · 失败 {failed}")
-                } else {
-                    format!("批量完成 · {succeeded} 个任务全部成功")
-                };
-                if failed > 0 {
-                    self.log_open = true;
-                }
-                self.outcome = Some(Outcome {
-                    kind: OutcomeKind::BatchDone,
-                    main,
-                    detail: format!("成功: {succeeded}\n失败: {failed}\n总计: {total_jobs}"),
-                    output_video: String::new(),
-                    batch_output_dir: self.last_batch_output_dir.clone(),
-                    failed_count: failed,
-                });
-            }
-            WorkerMsg::Cancelled(message) => {
-                self.finish_worker();
-                self.append_log("warn()", &message);
-                self.log_open = true;
-                self.outcome = None;
-                self.progress_text.clear();
-            }
-            WorkerMsg::Error(message) => {
-                self.finish_worker();
-                self.append_log("error()", &format!("转换异常: {message}"));
-                self.log_open = true;
-                self.outcome = Some(Outcome {
-                    kind: OutcomeKind::SingleFailed,
-                    main: format!("转换失败 · {message}"),
-                    detail: message,
-                    output_video: self.last_output_video.clone(),
-                    batch_output_dir: String::new(),
-                    failed_count: 0,
-                });
-            }
-        }
-    }
-
     fn export_log(&mut self) {
         if self.log_entries.is_empty() {
-            self.show_info("提示", "当前日志为空，无需导出。");
+            self.show_dialog(DialogKind::Info, "提示", "当前日志为空，无需导出。");
             return;
         }
         let content: String = self
@@ -2070,50 +1864,35 @@ impl TifToAviApp {
             "tif_to_avi_log_{}.txt",
             Local::now().format("%Y%m%d_%H%M%S")
         );
-        let save_path = rfd::FileDialog::new()
+        if let Some(path) = rfd::FileDialog::new()
             .set_title("导出运行日志")
             .add_filter("文本文件", &["txt"])
             .add_filter("所有文件", &["*"])
             .set_file_name(default_name)
-            .save_file();
-        if let Some(path) = save_path {
+            .save_file()
+        {
             match fs::write(&path, content) {
-                Ok(()) => {
-                    let msg = format!("日志已导出至: {}", path.display());
-                    self.append_log("INFO", &msg);
-                }
+                Ok(()) => self.append_log("INFO", &format!("日志已导出至: {}", path.display())),
                 Err(err) => {
-                    self.show_error_dialog("导出失败", &format!("无法写入日志文件: {err}"));
+                    self.show_dialog(DialogKind::Error, "导出失败", &format!("无法写入日志: {err}"))
                 }
             }
         }
     }
 
-    fn show_error_dialog(&mut self, title: &str, message: &str) {
-        self.dialog = Some(Dialog {
-            kind: DialogKind::Error,
-            title: title.to_string(),
-            message: message.to_string(),
-        });
-    }
-
-    fn reset_default_parameters(&mut self) {
-        let defaults = AppConfig::default();
-        self.fps_text = format_fps_value(defaults.fps);
-        self.codec = defaults.codec.clone();
-        self.resize_to_first = defaults.resize_to_first;
-        self.verify_output = defaults.verify_output;
-        self.batch_fps_text = format_fps_value(defaults.fps);
-        self.batch_codec = defaults.codec.clone();
-        self.batch_resize = defaults.resize_to_first;
-        self.batch_verify = defaults.verify_output;
-        self.config.fps = defaults.fps;
-        self.config.codec = defaults.codec;
-        self.config.resize_to_first = defaults.resize_to_first;
-        self.config.verify_output = defaults.verify_output;
+    fn reset_defaults(&mut self) {
+        let d = AppConfig::default();
+        self.default_fps_text = format_fps_value(d.fps);
+        self.default_codec = d.codec.clone();
+        self.default_resize = d.resize_to_first;
+        self.default_verify = d.verify_output;
+        self.batch_output_dir.clear();
+        self.config.fps = d.fps;
+        self.config.codec = d.codec;
+        self.config.resize_to_first = d.resize_to_first;
+        self.config.verify_output = d.verify_output;
+        self.config.batch_output_dir.clear();
         save_config(&self.config, None);
-        self.outcome = None;
-        self.refresh_duration_estimate();
     }
 
     fn open_in_explorer(target: &str) {
@@ -2128,7 +1907,6 @@ impl TifToAviApp {
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join(path)
         };
-
         #[cfg(target_os = "windows")]
         {
             if path.is_file() {
@@ -2137,11 +1915,9 @@ impl TifToAviApp {
                     .spawn();
             } else {
                 let dir = if path.is_dir() {
-                    path.clone()
+                    path
                 } else {
-                    path.parent()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or(path.clone())
+                    path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
                 };
                 if dir.is_dir() {
                     let _ = std::process::Command::new("explorer").arg(dir).spawn();
@@ -2151,17 +1927,12 @@ impl TifToAviApp {
         #[cfg(target_os = "macos")]
         {
             if path.is_file() {
-                let _ = std::process::Command::new("open")
-                    .arg("-R")
-                    .arg(&path)
-                    .spawn();
+                let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
             } else {
                 let dir = if path.is_dir() {
-                    path.clone()
+                    path
                 } else {
-                    path.parent()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or(path.clone())
+                    path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
                 };
                 if dir.is_dir() {
                     let _ = std::process::Command::new("open").arg(dir).spawn();
@@ -2171,11 +1942,9 @@ impl TifToAviApp {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             let dir = if path.is_dir() {
-                path.clone()
+                path
             } else {
-                path.parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or(path.clone())
+                path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
             };
             if dir.is_dir() {
                 let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
@@ -2184,9 +1953,6 @@ impl TifToAviApp {
     }
 
     fn play_video(path_str: &str) -> Result<(), String> {
-        if path_str.trim().is_empty() {
-            return Err("输出视频文件不存在。".to_string());
-        }
         let path = Path::new(path_str.trim());
         if !path.is_file() {
             return Err("输出视频文件不存在。".to_string());
@@ -2199,35 +1965,2184 @@ impl TifToAviApp {
                 .join(path)
         };
         #[cfg(target_os = "windows")]
-        {
-            std::process::Command::new("cmd")
-                .args(["/C", "start", "", &abs.to_string_lossy()])
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &abs.to_string_lossy()])
+            .spawn()
+            .map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
-        {
-            std::process::Command::new("open")
-                .arg(&abs)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
+        std::process::Command::new("open")
+            .arg(&abs)
+            .spawn()
+            .map_err(|e| e.to_string())?;
         #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            std::process::Command::new("xdg-open")
-                .arg(&abs)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
+        std::process::Command::new("xdg-open")
+            .arg(&abs)
+            .spawn()
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    // ------------------------- Rendering: windows & overlays -------------------------
+    // ------------------------- Pane 1: Unified Header Bar -------------------------
+
+    fn draw_header_bar(&mut self, ui: &mut egui::Ui) {
+        let mut add_folder = false;
+        ui.horizontal(|ui| {
+            // Left: sidebar toggle + add directory
+            let queue_label = if self.items.is_empty() {
+                "队列".to_string()
+            } else {
+                format!("队列 ({})", self.items.len())
+            };
+            let sb_style = if self.sidebar_open {
+                BtnStyle::Secondary
+            } else {
+                BtnStyle::Ghost
+            };
+            if icon_btn(ui, Icon::Sidebar, &queue_label, true, sb_style, 0.0, 28.0, 12.5)
+                .on_hover_text("显示/隐藏左侧输入队列")
+                .clicked()
+            {
+                self.sidebar_open = !self.sidebar_open;
+            }
+            if icon_btn(
+                ui,
+                Icon::Plus,
+                "添加目录",
+                !self.running,
+                BtnStyle::Secondary,
+                0.0,
+                28.0,
+                12.5,
+            )
+            .on_hover_text("选择单个 TIF 序列文件夹，或包含多个序列子文件夹的根目录 (Ctrl/Cmd+O)")
+            .clicked()
+            {
+                add_folder = true;
+            }
+
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new("TIF → AVI")
+                    .size(14.5)
+                    .strong()
+                    .color(text_color()),
+            );
+
+            // Center status pill
+            let pill_text = if self.importing {
+                "正在扫描目录...".to_string()
+            } else if let Some(item) = self.selected_item() {
+                if self.items.len() > 1 {
+                    format!("{} 个序列 · {}", self.items.len(), item.folder_name)
+                } else {
+                    item.folder_name.clone()
+                }
+            } else {
+                "未载入序列".to_string()
+            };
+            let pill_bg = surface_alt();
+            egui::Frame::new()
+                .fill(pill_bg)
+                .stroke(egui::Stroke::new(1.0_f32, border()))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(pill_text).size(11.5).color(muted()));
+                });
+
+            // Right: inspector toggle + theme + settings
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_btn(ui, Icon::Settings, "设置", true, BtnStyle::Ghost, 0.0, 28.0, 12.5)
+                    .clicked()
+                {
+                    self.settings_open = true;
+                }
+                let theme_label = if is_dark() { "浅色" } else { "深色" };
+                if icon_btn(ui, Icon::None, theme_label, true, BtnStyle::Ghost, 0.0, 28.0, 12.5)
+                    .clicked()
+                {
+                    let next = !is_dark();
+                    self.config.dark_mode = next;
+                    set_dark_mode(next);
+                    configure_style(ui.ctx());
+                    save_config(&self.config, None);
+                    ui.ctx().request_repaint();
+                }
+                let insp_style = if self.inspector_open {
+                    BtnStyle::Secondary
+                } else {
+                    BtnStyle::Ghost
+                };
+                if icon_btn(
+                    ui,
+                    Icon::Inspector,
+                    "检查器",
+                    true,
+                    insp_style,
+                    0.0,
+                    28.0,
+                    12.5,
+                )
+                .on_hover_text("显示/隐藏右侧输出设置检查器")
+                .clicked()
+                {
+                    self.inspector_open = !self.inspector_open;
+                }
+            });
+        });
+
+        if add_folder {
+            self.browse_add_folder();
+        }
+    }
+
+    // ------------------------- Pane 2: Left Queue Sidebar -------------------------
+
+    fn draw_queue_sidebar(&mut self, ui: &mut egui::Ui) {
+        let mut select_id: Option<u64> = None;
+        let mut toggle_check: Option<u64> = None;
+        let mut rescan_all = false;
+        let mut select_all = false;
+        let mut remove_checked = false;
+        let mut clear_done = false;
+
+        // Pane header
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("输入队列 ({})", self.items.len()))
+                    .size(11.5)
+                    .strong()
+                    .color(muted()),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_btn(
+                    ui,
+                    Icon::Refresh,
+                    "",
+                    !self.running && !self.items.is_empty(),
+                    BtnStyle::Ghost,
+                    24.0,
+                    24.0,
+                    11.0,
+                )
+                .on_hover_text("重新扫描队列中的所有序列")
+                .clicked()
+                {
+                    rescan_all = true;
+                }
+            });
+        });
+        ui.separator();
+
+        // Queue list
+        let list_h = (ui.available_height() - 36.0).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt("queue_sidebar_scroll")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.items.is_empty() {
+                    ui.add_space(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("暂无序列").size(12.5).color(muted()));
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("点击「添加目录」或拖入文件夹")
+                                .size(11.0)
+                                .color(muted()),
+                        );
+                    });
+                    return;
+                }
+
+                for item in &self.items {
+                    let is_selected = self.selected_id == Some(item.id);
+                    let card_fill = if is_selected {
+                        soft_blue_bg()
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    let card_stroke = if is_selected {
+                        egui::Stroke::new(1.0_f32, primary())
+                    } else {
+                        egui::Stroke::NONE
+                    };
+
+                    let frame_resp = egui::Frame::new()
+                        .fill(card_fill)
+                        .stroke(card_stroke)
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(8, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let mut checked = item.checked;
+                                if ui
+                                    .add_enabled(
+                                        !self.running,
+                                        egui::Checkbox::without_text(&mut checked),
+                                    )
+                                    .changed()
+                                {
+                                    toggle_check = Some(item.id);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&item.folder_name)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(text_color()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(item.folder_path.display().to_string());
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if item.scanning {
+                                            ui.spinner();
+                                        } else {
+                                            let (b_text, b_color, b_tip) = match &item.status {
+                                                ItemStatus::Queued => {
+                                                    ("排队中".to_string(), muted(), None)
+                                                }
+                                                ItemStatus::Running(pct) => (
+                                                    format!("{pct:.0}%"),
+                                                    primary(),
+                                                    None,
+                                                ),
+                                                ItemStatus::Done(res) => (
+                                                    "已完成".to_string(),
+                                                    success(),
+                                                    Some(format!(
+                                                        "{} 帧 · {:.2} MB · {}",
+                                                        res.added_frames,
+                                                        res.file_size_bytes as f64
+                                                            / (1024.0 * 1024.0),
+                                                        res.output_video
+                                                    )),
+                                                ),
+                                                ItemStatus::Failed(err) => (
+                                                    "失败".to_string(),
+                                                    error(),
+                                                    Some(format!("失败原因：{err}")),
+                                                ),
+                                                ItemStatus::Cancelled => {
+                                                    ("已取消".to_string(), muted(), None)
+                                                }
+                                                ItemStatus::Idle => {
+                                                    if let Some(err) = &item.scan_error {
+                                                        (
+                                                            "无效".to_string(),
+                                                            error(),
+                                                            Some(err.clone()),
+                                                        )
+                                                    } else if let Some(s) = &item.scan {
+                                                        if s.missing_indices_count > 0 {
+                                                            (
+                                                                format!(
+                                                                    "跳号 {}",
+                                                                    s.missing_indices_count
+                                                                ),
+                                                                warn(),
+                                                                Some(format!(
+                                                                    "索引 {} ~ {} 中缺失 {} 帧",
+                                                                    s.start_index,
+                                                                    s.end_index,
+                                                                    s.missing_indices_count
+                                                                )),
+                                                            )
+                                                        } else {
+                                                            ("连续".to_string(), success(), None)
+                                                        }
+                                                    } else {
+                                                        ("待扫描".to_string(), muted(), None)
+                                                    }
+                                                }
+                                            };
+                                            let badge_resp = draw_badge(ui, &b_text, b_color);
+                                            if let Some(tip) = b_tip {
+                                                badge_resp.on_hover_text(tip);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+
+                            // Metadata row
+                            let meta = if let Some(s) = &item.scan {
+                                format!("{} 帧 · {}×{}", s.frames.len(), s.width, s.height)
+                            } else if item.scanning {
+                                "正在扫描...".to_string()
+                            } else {
+                                "未检测到有效帧".to_string()
+                            };
+                            ui.label(
+                                egui::RichText::new(meta)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(muted()),
+                            );
+
+                            // Mini progress bar when running
+                            if let ItemStatus::Running(pct) = item.status {
+                                ui.add_space(2.0);
+                                let w = ui.available_width();
+                                let (bar_rect, _) =
+                                    ui.allocate_exact_size(egui::vec2(w, 3.0), egui::Sense::hover());
+                                ui.painter().rect_filled(bar_rect, 2.0, border());
+                                let fill_w = (w * (pct / 100.0).clamp(0.0, 1.0)).max(2.0);
+                                let fill_rect = egui::Rect::from_min_size(
+                                    bar_rect.min,
+                                    egui::vec2(fill_w, 3.0),
+                                );
+                                ui.painter().rect_filled(fill_rect, 2.0, primary());
+                            }
+                        });
+
+                    if frame_resp.response.interact(egui::Sense::click()).clicked() {
+                        select_id = Some(item.id);
+                    }
+                    ui.add_space(2.0);
+                }
+            });
+
+        // Footer controls
+        ui.separator();
+        ui.horizontal(|ui| {
+            let can_edit = !self.running && !self.items.is_empty();
+            let all_checked = !self.items.is_empty() && self.items.iter().all(|i| i.checked);
+            if icon_btn(
+                ui,
+                Icon::None,
+                if all_checked { "取消全选" } else { "全选" },
+                can_edit,
+                BtnStyle::Ghost,
+                0.0,
+                24.0,
+                11.5,
+            )
+            .clicked()
+            {
+                select_all = true;
+            }
+            if self
+                .items
+                .iter()
+                .any(|i| matches!(i.status, ItemStatus::Done(_)))
+                && icon_btn(ui, Icon::None, "清已完成", can_edit, BtnStyle::Ghost, 0.0, 24.0, 11.5)
+                    .clicked()
+            {
+                clear_done = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let any_checked = self.items.iter().any(|i| i.checked);
+                if icon_btn(
+                    ui,
+                    Icon::Trash,
+                    "",
+                    can_edit && any_checked,
+                    BtnStyle::Ghost,
+                    24.0,
+                    24.0,
+                    11.0,
+                )
+                .on_hover_text("移除已勾选序列")
+                .clicked()
+                {
+                    remove_checked = true;
+                }
+            });
+        });
+
+        if let Some(id) = toggle_check {
+            if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+                item.checked = !item.checked;
+            }
+        }
+        if let Some(id) = select_id {
+            self.select_item(id);
+        }
+        if rescan_all {
+            let ids: Vec<u64> = self.items.iter().map(|i| i.id).collect();
+            for id in ids {
+                self.request_item_scan(id, false, true);
+            }
+        }
+        if select_all {
+            let all_checked = self.items.iter().all(|i| i.checked);
+            for item in &mut self.items {
+                item.checked = !all_checked;
+            }
+        }
+        if clear_done {
+            self.items
+                .retain(|i| !matches!(i.status, ItemStatus::Done(_)));
+            self.fix_selection_after_removal();
+        }
+        if remove_checked {
+            self.items.retain(|i| !i.checked);
+            self.outcome = None;
+            self.fix_selection_after_removal();
+        }
+    }
+
+    fn fix_selection_after_removal(&mut self) {
+        let still_exists = self
+            .selected_id
+            .map(|id| self.items.iter().any(|i| i.id == id))
+            .unwrap_or(false);
+        if !still_exists {
+            if let Some(first) = self.items.first().map(|i| i.id) {
+                self.select_item(first);
+            } else {
+                self.selected_id = None;
+                self.preview_item_id = None;
+                self.preview_texture = None;
+                self.preview_error = None;
+                self.preview_index = 0;
+            }
+        }
+    }
+
+    // ------------------------- Pane 3: Center Frameless Viewport + Timeline -------------------------
+
+    fn draw_center_viewport(&mut self, ui: &mut egui::Ui) {
+        let mut pick_folder = false;
+        let mut enlarge = false;
+        let mut new_frame_idx: Option<usize> = None;
+
+        let selected = self.selected_item().cloned();
+        let has_frames = selected
+            .as_ref()
+            .and_then(|i| i.scan.as_ref())
+            .map(|s| !s.frames.is_empty())
+            .unwrap_or(false);
+
+        let timeline_h = if has_frames { 68.0 } else { 0.0 };
+        let avail = ui.available_size();
+        let vp_h = (avail.y - timeline_h).max(180.0);
+
+        // 1. Frameless dark canvas
+        let sense = if self.preview_texture.is_some() && has_frames {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (vp_rect, vp_resp) = ui.allocate_exact_size(egui::vec2(avail.x, vp_h), sense);
+        if self.preview_texture.is_some() && has_frames {
+            let r = vp_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("点击放大预览");
+            if r.clicked() {
+                enlarge = true;
+            }
+        }
+        let painter = ui.painter_at(vp_rect);
+        painter.rect_filled(vp_rect, 0.0, canvas_bg());
+
+        if let Some(item) = &selected {
+            if item.scanning {
+                painter.text(
+                    vp_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("正在扫描 {} ...", item.folder_name),
+                    egui::FontId::proportional(14.0),
+                    egui::Color32::from_rgb(0xC7, 0xD2, 0xE0),
+                );
+            } else if let Some(tex) = &self.preview_texture {
+                Self::draw_preview_texture(vp_rect, tex, &painter);
+
+                // Subtle HUD chips (top-left & top-right)
+                if let Some(scan) = &item.scan {
+                    let hud_text = format!(
+                        "{} × {}  ·  {} 帧",
+                        scan.width,
+                        scan.height,
+                        scan.frames.len()
+                    );
+                    let font = egui::FontId::monospace(11.0);
+                    let galley = painter.layout_no_wrap(
+                        hud_text,
+                        font,
+                        egui::Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                    );
+                    let chip_rect = egui::Rect::from_min_size(
+                        vp_rect.min + egui::vec2(12.0, 12.0),
+                        galley.size() + egui::vec2(14.0, 8.0),
+                    );
+                    painter.rect_filled(
+                        chip_rect,
+                        6.0,
+                        egui::Color32::from_rgba_unmultiplied(11, 14, 19, 185),
+                    );
+                    painter.rect_stroke(
+                        chip_rect,
+                        6.0,
+                        egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        chip_rect.min + egui::vec2(7.0, 4.0),
+                        galley,
+                        egui::Color32::WHITE,
+                    );
+                }
+
+                if self.preview_loading {
+                    let badge_pos = egui::pos2(vp_rect.max.x - 82.0, vp_rect.min.y + 12.0);
+                    let r = egui::Rect::from_min_size(badge_pos, egui::vec2(70.0, 22.0));
+                    painter.rect_filled(
+                        r,
+                        6.0,
+                        egui::Color32::from_rgba_unmultiplied(11, 14, 19, 195),
+                    );
+                    painter.text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "加载中...",
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::from_rgb(0x93, 0xC5, 0xFD),
+                    );
+                }
+            } else {
+                let err_text = self
+                    .preview_error
+                    .as_deref()
+                    .or(item.scan_error.as_deref())
+                    .unwrap_or(if self.preview_loading {
+                        "正在加载首帧预览..."
+                    } else {
+                        "暂无可预览图像"
+                    });
+                painter.text(
+                    vp_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    err_text,
+                    egui::FontId::proportional(14.0),
+                    egui::Color32::from_rgb(0xCB, 0xD5, 0xE1),
+                );
+            }
+        } else {
+            // Clean ImageOptim/Permute-style Empty Drop Zone
+            let box_w = (vp_rect.width() - 48.0).clamp(260.0, 410.0);
+            let box_h = 226.0;
+            let drop_rect = egui::Rect::from_center_size(vp_rect.center(), egui::vec2(box_w, box_h));
+            painter.rect_stroke(
+                drop_rect,
+                12.0,
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0x33, 0x41, 0x55)),
+                egui::StrokeKind::Inside,
+            );
+            let c = drop_rect.center();
+            let icon_c = c + egui::vec2(0.0, -56.0);
+            let stroke = egui::Stroke::new(1.8_f32, egui::Color32::from_rgb(0x64, 0x74, 0x8B));
+            painter.circle_stroke(icon_c, 20.0, stroke);
+            painter.line_segment(
+                [icon_c + egui::vec2(0.0, -8.0), icon_c + egui::vec2(0.0, 8.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [icon_c + egui::vec2(-6.0, 2.0), icon_c + egui::vec2(0.0, 8.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [icon_c + egui::vec2(6.0, 2.0), icon_c + egui::vec2(0.0, 8.0)],
+                stroke,
+            );
+
+            painter.text(
+                c + egui::vec2(0.0, -14.0),
+                egui::Align2::CENTER_CENTER,
+                "拖入一个或多个 TIF 文件夹",
+                egui::FontId::proportional(15.5),
+                egui::Color32::from_rgb(0xE2, 0xE8, 0xF0),
+            );
+            painter.text(
+                c + egui::vec2(0.0, 10.0),
+                egui::Align2::CENTER_CENTER,
+                "单个序列直接预览，多个子文件夹自动加入左侧队列",
+                egui::FontId::proportional(12.0),
+                egui::Color32::from_rgb(0x8B, 0x98, 0xA8),
+            );
+
+            let btn_rect = egui::Rect::from_center_size(
+                c + egui::vec2(0.0, 48.0),
+                egui::vec2(132.0, 34.0),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(btn_rect)
+                    .layout(egui::Layout::centered_and_justified(
+                        egui::Direction::LeftToRight,
+                    )),
+            );
+            if icon_btn(&mut child, Icon::Folder, "选择文件夹", true, BtnStyle::Primary, 132.0, 34.0, 13.0)
+                .clicked()
+            {
+                pick_folder = true;
+            }
+
+            painter.text(
+                c + egui::vec2(0.0, 84.0),
+                egui::Align2::CENTER_CENTER,
+                "支持 .tif / .tiff · 灰度 / RGB / 16 位科研图像",
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_rgb(0x64, 0x74, 0x8B),
+            );
+        }
+
+        // 2. Rerun-style Timeline Dock (attached directly below the dark viewport)
+        if let Some(item) = &selected {
+            if let Some(scan) = &item.scan {
+                if !scan.frames.is_empty() {
+                    let frame_total = scan.frames.len();
+                    let cur_idx = self.preview_index.min(frame_total - 1);
+                    let cur_filename = scan.frames[cur_idx].filename.clone();
+                    let gaps = scan.missing_gap_positions();
+
+                    egui::Frame::new()
+                        .fill(timeline_bg())
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let can_step = frame_total > 1 && !item.scanning;
+                                if icon_btn(
+                                    ui,
+                                    Icon::ChevronLeft,
+                                    "",
+                                    can_step && cur_idx > 0,
+                                    BtnStyle::DarkGhost,
+                                    26.0,
+                                    24.0,
+                                    11.0,
+                                )
+                                .on_hover_text("上一帧 (←)")
+                                .clicked()
+                                {
+                                    new_frame_idx = Some(cur_idx.saturating_sub(1));
+                                }
+                                if icon_btn(
+                                    ui,
+                                    Icon::ChevronRight,
+                                    "",
+                                    can_step && cur_idx + 1 < frame_total,
+                                    BtnStyle::DarkGhost,
+                                    26.0,
+                                    24.0,
+                                    11.0,
+                                )
+                                .on_hover_text("下一帧 (→)")
+                                .clicked()
+                                {
+                                    new_frame_idx = Some((cur_idx + 1).min(frame_total - 1));
+                                }
+
+                                // Custom Rerun-style interactive timeline track with orange gap markers
+                                let track_w = (ui.available_width() - 116.0).max(80.0);
+                                let (track_rect, track_resp) = ui.allocate_exact_size(
+                                    egui::vec2(track_w, 22.0),
+                                    if can_step {
+                                        egui::Sense::click_and_drag()
+                                    } else {
+                                        egui::Sense::hover()
+                                    },
+                                );
+                                let tp = ui.painter_at(track_rect);
+                                tp.rect_filled(
+                                    track_rect,
+                                    4.0,
+                                    egui::Color32::from_rgb(0x1E, 0x27, 0x34),
+                                );
+                                tp.rect_stroke(
+                                    track_rect,
+                                    4.0,
+                                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x2D, 0x39, 0x4B)),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                let frac = if frame_total > 1 {
+                                    cur_idx as f32 / (frame_total - 1) as f32
+                                } else {
+                                    0.0
+                                };
+                                let fill_rect = egui::Rect::from_min_max(
+                                    track_rect.min,
+                                    egui::pos2(
+                                        track_rect.min.x + track_rect.width() * frac,
+                                        track_rect.max.y,
+                                    ),
+                                );
+                                tp.rect_filled(
+                                    fill_rect,
+                                    4.0,
+                                    egui::Color32::from_rgba_unmultiplied(59, 130, 246, 65),
+                                );
+
+                                // Orange gap markers for missing indices
+                                for &(pos, _missing) in &gaps {
+                                    let gx = track_rect.min.x + track_rect.width() * pos;
+                                    let gap_rect = egui::Rect::from_center_size(
+                                        egui::pos2(gx, track_rect.center().y),
+                                        egui::vec2(4.0, track_rect.height() - 4.0),
+                                    );
+                                    tp.rect_filled(gap_rect, 1.0, warn());
+                                }
+
+                                // Playhead line
+                                let head_x = (track_rect.min.x + track_rect.width() * frac)
+                                    .clamp(track_rect.min.x + 2.0, track_rect.max.x - 2.0);
+                                tp.line_segment(
+                                    [
+                                        egui::pos2(head_x, track_rect.min.y + 1.0),
+                                        egui::pos2(head_x, track_rect.max.y - 1.0),
+                                    ],
+                                    egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(0x60, 0xA5, 0xFA)),
+                                );
+
+                                if can_step
+                                    && (track_resp.clicked() || track_resp.dragged())
+                                {
+                                    if let Some(pos) = track_resp.interact_pointer_pos() {
+                                        let t = ((pos.x - track_rect.min.x) / track_rect.width())
+                                            .clamp(0.0, 1.0);
+                                        let idx = (t * (frame_total - 1) as f32).round() as usize;
+                                        if idx != cur_idx {
+                                            new_frame_idx = Some(idx);
+                                        }
+                                    }
+                                }
+
+                                ui.label(
+                                    egui::RichText::new(format!("{} / {}", cur_idx + 1, frame_total))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+                                );
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_btn(
+                                            ui,
+                                            Icon::Expand,
+                                            "",
+                                            self.preview_texture.is_some(),
+                                            BtnStyle::DarkGhost,
+                                            26.0,
+                                            24.0,
+                                            11.0,
+                                        )
+                                        .on_hover_text("放大预览")
+                                        .clicked()
+                                        {
+                                            enlarge = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{cur_filename}  ·  索引 {} ~ {}",
+                                            scan.start_index, scan.end_index
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(0x8B, 0x98, 0xA8)),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if scan.missing_indices_count > 0 {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "▲ 橙色刻度 = 跳号 {} 帧",
+                                                    scan.missing_indices_count
+                                                ))
+                                                .size(11.0)
+                                                .color(warn()),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                egui::RichText::new("● 序列连续，无跳号")
+                                                    .size(11.0)
+                                                    .color(success()),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+            }
+        }
+
+        if pick_folder {
+            self.browse_add_folder();
+        }
+        if enlarge {
+            self.enlarge_preview = true;
+        }
+        if let Some(idx) = new_frame_idx {
+            self.schedule_preview_frame(idx);
+        }
+    }
+
+    fn draw_preview_texture(
+        rect: egui::Rect,
+        texture: &egui::TextureHandle,
+        painter: &egui::Painter,
+    ) {
+        let size = texture.size_vec2();
+        let max_w = (rect.width() - 28.0).max(1.0);
+        let max_h = (rect.height() - 28.0).max(1.0);
+        let scale = (max_w / size.x).min(max_h / size.y).min(1.0);
+        let draw_size = size * scale;
+        let img_rect = egui::Rect::from_center_size(rect.center(), draw_size);
+        painter.image(
+            texture.id(),
+            img_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+
+    // ------------------------- Pane 4: Right Inspector -------------------------
+
+    fn draw_inspector(&mut self, ui: &mut egui::Ui) {
+        let mut apply_all = false;
+        let mut rescan_item: Option<u64> = None;
+        let mut pick_output = false;
+
+        // Pane header
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("输出设置")
+                    .size(11.5)
+                    .strong()
+                    .color(muted()),
+            );
+            if self.items.len() > 1 && self.selected_id.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.running,
+                            egui::Button::new(
+                                egui::RichText::new("应用到全部")
+                                    .size(11.5)
+                                    .color(primary()),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("将当前序列的帧率、编码与校验设置同步给队列中的所有序列")
+                        .clicked()
+                    {
+                        apply_all = true;
+                    }
+                });
+            }
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .id_salt("inspector_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!self.running, |ui| {
+                    if let Some(idx) = self.selected_item_index() {
+                        let item_id = self.items[idx].id;
+                        let detected_prefixes = self.items[idx]
+                            .scan
+                            .as_ref()
+                            .map(|s| s.detected_prefixes.clone())
+                            .unwrap_or_default();
+
+                        // Section 1: Sequence matching
+                        section_heading(ui, "序列匹配");
+                        field_label(ui, "文件前缀");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let edit_w = (ui.available_width() - 68.0).max(90.0);
+                            let resp = ui.add_sized(
+                                [edit_w, 30.0],
+                                egui::TextEdit::singleline(&mut self.items[idx].prefix)
+                                    .hint_text(egui::RichText::new("自动识别").color(muted()))
+                                    .vertical_align(egui::Align::Center),
+                            );
+                            if resp.changed() {
+                                self.outcome = None;
+                            }
+                            if resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                rescan_item = Some(item_id);
+                            }
+                            let mut chosen_prefix: Option<String> = None;
+                            egui::ComboBox::from_id_salt("insp_prefix_pick")
+                                .width(28.0)
+                                .selected_text("")
+                                .show_ui(ui, |ui| {
+                                    for (p, cnt) in &detected_prefixes {
+                                        let label = format!("{p}（{cnt} 帧）");
+                                        if ui
+                                            .selectable_label(self.items[idx].prefix == *p, label)
+                                            .clicked()
+                                        {
+                                            chosen_prefix = Some(p.clone());
+                                        }
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            self.items[idx].prefix == ALL_PREFIX_LABEL,
+                                            ALL_PREFIX_LABEL,
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen_prefix = Some(ALL_PREFIX_LABEL.to_string());
+                                    }
+                                });
+                            if let Some(p) = chosen_prefix {
+                                self.items[idx].prefix = p;
+                                self.outcome = None;
+                                rescan_item = Some(item_id);
+                            }
+                            if icon_btn(
+                                ui,
+                                Icon::Refresh,
+                                "",
+                                !self.items[idx].scanning,
+                                BtnStyle::Secondary,
+                                30.0,
+                                30.0,
+                                11.0,
+                            )
+                            .on_hover_text("重新扫描当前序列")
+                            .clicked()
+                            {
+                                rescan_item = Some(item_id);
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Section 2: Encoding & FPS
+                        section_heading(ui, "编码与帧率");
+                        field_label(ui, "帧率 (FPS)");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let resp = ui.add_sized(
+                                [58.0, 28.0],
+                                egui::TextEdit::singleline(&mut self.items[idx].fps_text)
+                                    .vertical_align(egui::Align::Center),
+                            );
+                            if resp.changed() {
+                                self.default_fps_text = self.items[idx].fps_text.clone();
+                                self.outcome = None;
+                            }
+                            for p in ["15", "24", "30", "60"] {
+                                let active = self.items[idx].fps_text.trim() == p;
+                                let style = if active {
+                                    BtnStyle::Primary
+                                } else {
+                                    BtnStyle::Secondary
+                                };
+                                if icon_btn(ui, Icon::None, p, true, style, 38.0, 28.0, 11.5)
+                                    .clicked()
+                                {
+                                    self.items[idx].fps_text = p.to_string();
+                                    self.default_fps_text = p.to_string();
+                                    self.outcome = None;
+                                }
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        field_label(ui, "视频编码");
+                        let mut chosen_codec: Option<String> = None;
+                        egui::ComboBox::from_id_salt("insp_codec_pick")
+                            .selected_text(codec_display(&self.items[idx].codec))
+                            .width(ui.available_width().max(140.0))
+                            .show_ui(ui, |ui| {
+                                for (label, value) in CODEC_OPTIONS {
+                                    if ui
+                                        .selectable_label(self.items[idx].codec == value, label)
+                                        .clicked()
+                                    {
+                                        chosen_codec = Some(value.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(c) = chosen_codec {
+                            self.items[idx].codec = c.clone();
+                            self.default_codec = c;
+                            self.outcome = None;
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Section 3: Output & Verification
+                        section_heading(ui, "输出与校验");
+                        field_label(ui, "输出文件");
+                        let full_path = self.items[idx].output_video.trim().to_string();
+                        let mut filename = if full_path.is_empty() {
+                            String::new()
+                        } else {
+                            Path::new(&full_path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&full_path)
+                                .to_string()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let edit_w = (ui.available_width() - 36.0).max(100.0);
+                            let resp = ui
+                                .add_sized(
+                                    [edit_w, 30.0],
+                                    egui::TextEdit::singleline(&mut filename)
+                                        .hint_text(
+                                            egui::RichText::new("输出文件名.avi").color(muted()),
+                                        )
+                                        .vertical_align(egui::Align::Center),
+                                )
+                                .on_hover_text(if full_path.is_empty() {
+                                    "输出文件完整路径"
+                                } else {
+                                    &full_path
+                                });
+                            if resp.changed() {
+                                let new_name = filename.trim();
+                                if new_name.is_empty() {
+                                    self.items[idx].output_video.clear();
+                                } else {
+                                    let parent = Path::new(&full_path).parent();
+                                    self.items[idx].output_video = match parent {
+                                        Some(p) if !p.as_os_str().is_empty() => {
+                                            p.join(new_name).to_string_lossy().to_string()
+                                        }
+                                        _ => new_name.to_string(),
+                                    };
+                                }
+                                self.outcome = None;
+                            }
+                            if icon_btn(
+                                ui,
+                                Icon::More,
+                                "",
+                                true,
+                                BtnStyle::Secondary,
+                                30.0,
+                                30.0,
+                                11.0,
+                            )
+                            .on_hover_text("选择输出路径")
+                            .clicked()
+                            {
+                                pick_output = true;
+                            }
+                        });
+
+                        if let Some(parent) = Path::new(&full_path).parent() {
+                            let ps = parent.to_string_lossy().to_string();
+                            if !ps.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("保存至：{ps}"))
+                                            .size(11.0)
+                                            .color(muted()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(ps);
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        if ui
+                            .checkbox(&mut self.items[idx].resize_to_first, "尺寸不一致时自动缩放")
+                            .changed()
+                        {
+                            self.default_resize = self.items[idx].resize_to_first;
+                            self.outcome = None;
+                        }
+                        if ui
+                            .checkbox(&mut self.items[idx].verify_output, "转换后校验视频完整性")
+                            .changed()
+                        {
+                            self.default_verify = self.items[idx].verify_output;
+                            self.outcome = None;
+                        }
+                        ui.label(
+                            egui::RichText::new("AUTO 策略：MJPG → DIVX → IYUV → XVID")
+                                .size(10.5)
+                                .color(muted()),
+                        );
+
+                        // Section 4: Sequence metrics
+                        if let Some(scan) = &self.items[idx].scan {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            section_heading(ui, "序列信息");
+                            let dur = parse_fps(&self.items[idx].fps_text)
+                                .map(|f| format!("{:.2} s", scan.frames.len() as f64 / f))
+                                .unwrap_or_else(|_| "FPS 无效".to_string());
+                            let rows = [
+                                ("总帧数", format!("{} 帧", scan.frames.len())),
+                                ("分辨率", format!("{} × {}", scan.width, scan.height)),
+                                ("预计时长", dur),
+                                (
+                                    "索引范围",
+                                    format!("{} ~ {}", scan.start_index, scan.end_index),
+                                ),
+                            ];
+                            for (k, v) in rows {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(k).size(11.5).color(muted()));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(v)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(text_color()),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        }
+                    } else {
+                        // Empty queue: show global defaults cleanly
+                        section_heading(ui, "默认导出参数");
+                        ui.label(
+                            egui::RichText::new("添加序列后自动套用以下默认设置")
+                                .size(11.5)
+                                .color(muted()),
+                        );
+                        ui.add_space(4.0);
+                        field_label(ui, "默认帧率 (FPS)");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.add_sized(
+                                [58.0, 28.0],
+                                egui::TextEdit::singleline(&mut self.default_fps_text)
+                                    .vertical_align(egui::Align::Center),
+                            );
+                            for p in ["15", "24", "30", "60"] {
+                                let active = self.default_fps_text.trim() == p;
+                                let style = if active {
+                                    BtnStyle::Primary
+                                } else {
+                                    BtnStyle::Secondary
+                                };
+                                if icon_btn(ui, Icon::None, p, true, style, 38.0, 28.0, 11.5)
+                                    .clicked()
+                                {
+                                    self.default_fps_text = p.to_string();
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        field_label(ui, "默认编码");
+                        egui::ComboBox::from_id_salt("default_codec_pick")
+                            .selected_text(codec_display(&self.default_codec))
+                            .width(ui.available_width().max(140.0))
+                            .show_ui(ui, |ui| {
+                                for (label, value) in CODEC_OPTIONS {
+                                    if ui
+                                        .selectable_label(self.default_codec == value, label)
+                                        .clicked()
+                                    {
+                                        self.default_codec = value.to_string();
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.checkbox(&mut self.default_resize, "尺寸不一致时自动缩放");
+                        ui.checkbox(&mut self.default_verify, "转换后校验视频完整性");
+                    }
+                });
+            });
+
+        if apply_all {
+            self.apply_selected_settings_to_all();
+        }
+        if let Some(id) = rescan_item {
+            self.request_item_scan(id, false, false);
+        }
+        if pick_output {
+            self.browse_output_video_for_selected();
+        }
+    }
+
+    // ------------------------- Pane 5: Slim Status Bar + Log Drawer -------------------------
+
+    fn draw_bottom_bar(&mut self, ui: &mut egui::Ui) {
+        let mut action: Option<&'static str> = None;
+        let mut clear_log = false;
+        let mut export_log = false;
+
+        let checked_ready: Vec<&QueueItem> = self
+            .items
+            .iter()
+            .filter(|i| i.checked && i.scan.is_some())
+            .collect();
+        let any_scanning = self.importing || self.items.iter().any(|i| i.scanning);
+
+        ui.horizontal(|ui| {
+            // Left: status dot + concise summary or progress
+            if self.running {
+                let pct = self.progress.clamp(0.0, 100.0);
+                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, primary());
+                ui.label(
+                    egui::RichText::new(format!("{pct:.0}%"))
+                        .monospace()
+                        .strong()
+                        .color(primary()),
+                );
+                let bar_w = (ui.available_width() * 0.28).clamp(90.0, 220.0);
+                ui.add_sized(
+                    [bar_w, 8.0],
+                    egui::ProgressBar::new(pct / 100.0)
+                        .fill(primary())
+                        .corner_radius(4),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&self.progress_text)
+                            .size(12.0)
+                            .color(muted()),
+                    )
+                    .truncate(),
+                );
+            } else if let Some(out) = &self.outcome {
+                let dot_color = if out.failed == 0 {
+                    success()
+                } else if out.succeeded > 0 {
+                    warn()
+                } else {
+                    error()
+                };
+                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
+                let text = if out.failed == 0 {
+                    if out.total_jobs == 1 {
+                        "导出完成".to_string()
+                    } else {
+                        format!("批量导出完成 · {} 个序列全部成功", out.succeeded)
+                    }
+                } else {
+                    format!("导出结束 · 成功 {} · 失败 {}", out.succeeded, out.failed)
+                };
+                ui.label(egui::RichText::new(text).strong().color(dot_color));
+            } else if any_scanning {
+                ui.spinner();
+                ui.label(egui::RichText::new("正在扫描图像序列...").size(12.5).color(muted()));
+            } else {
+                let ready = !checked_ready.is_empty();
+                let dot_color = if ready { success() } else { muted() };
+                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
+                let summary = if ready {
+                    let total_frames: usize = checked_ready.iter().map(|i| i.frame_count()).sum();
+                    if checked_ready.len() == 1 {
+                        let it = checked_ready[0];
+                        let dur = parse_fps(&it.fps_text)
+                            .map(|f| format!("{:.1}s", it.frame_count() as f64 / f))
+                            .unwrap_or_else(|_| "--".to_string());
+                        format!(
+                            "已就绪 · {} 帧 · 预计 {} · {} FPS · {}",
+                            total_frames,
+                            dur,
+                            it.fps_text.trim(),
+                            it.effective_codec()
+                        )
+                    } else {
+                        format!(
+                            "已就绪 · 已勾选 {} 个序列 · 共 {} 帧",
+                            checked_ready.len(),
+                            total_frames
+                        )
+                    }
+                } else {
+                    "等待添加 TIF 图像序列".to_string()
+                };
+                ui.label(egui::RichText::new(summary).size(12.5).color(muted()));
+            }
+
+            // Right: primary CTA + contextual buttons + log pill
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.running {
+                    if icon_btn(ui, Icon::Cancel, "取消导出", true, BtnStyle::Danger, 108.0, 32.0, 13.0)
+                        .clicked()
+                    {
+                        action = Some("cancel");
+                    }
+                } else if let Some(out) = &self.outcome {
+                    if out.failed > 0 {
+                        if icon_btn(
+                            ui,
+                            Icon::Refresh,
+                            "仅重试失败",
+                            true,
+                            BtnStyle::Primary,
+                            112.0,
+                            32.0,
+                            13.0,
+                        )
+                        .clicked()
+                        {
+                            action = Some("retry_failed");
+                        }
+                    } else if out.total_jobs == 1 && !out.last_video.is_empty() {
+                        if icon_btn(ui, Icon::Play, "播放视频", true, BtnStyle::Primary, 108.0, 32.0, 13.0)
+                            .clicked()
+                        {
+                            action = Some("play");
+                        }
+                    } else if icon_btn(
+                        ui,
+                        Icon::Play,
+                        "重新导出",
+                        !checked_ready.is_empty(),
+                        BtnStyle::Primary,
+                        108.0,
+                        32.0,
+                        13.0,
+                    )
+                    .clicked()
+                    {
+                        action = Some("export");
+                    }
+                    if !out.last_dir.is_empty()
+                        && icon_btn(
+                            ui,
+                            Icon::Folder,
+                            "打开目录",
+                            true,
+                            BtnStyle::Secondary,
+                            0.0,
+                            32.0,
+                            12.5,
+                        )
+                        .clicked()
+                    {
+                        action = Some("open_dir");
+                    }
+                    if icon_btn(
+                        ui,
+                        Icon::List,
+                        "详情",
+                        true,
+                        BtnStyle::Secondary,
+                        0.0,
+                        32.0,
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        action = Some("details");
+                    }
+                } else {
+                    let cta_label = if checked_ready.len() > 1 {
+                        format!("全部导出 ({})", checked_ready.len())
+                    } else {
+                        "开始导出".to_string()
+                    };
+                    let enabled = !any_scanning && !checked_ready.is_empty();
+                    if icon_btn(
+                        ui,
+                        Icon::Play,
+                        &cta_label,
+                        enabled,
+                        BtnStyle::Primary,
+                        116.0,
+                        32.0,
+                        13.0,
+                    )
+                    .clicked()
+                    {
+                        action = Some("export");
+                    }
+                }
+
+                // Log drawer toggle pill
+                let arrow = if self.log_open { "▾" } else { "▸" };
+                let log_lbl = format!("日志 ({}) {arrow}", self.log_entries.len());
+                if icon_btn(
+                    ui,
+                    Icon::List,
+                    &log_lbl,
+                    true,
+                    if self.log_open {
+                        BtnStyle::Secondary
+                    } else {
+                        BtnStyle::Ghost
+                    },
+                    0.0,
+                    28.0,
+                    12.0,
+                )
+                .clicked()
+                {
+                    self.log_open = !self.log_open;
+                }
+            });
+        });
+
+        // Expandable log drawer
+        if self.log_open {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                for (f, label) in [
+                    (LogFilter::All, "全部"),
+                    (LogFilter::Warn, "警告"),
+                    (LogFilter::Error, "错误"),
+                ] {
+                    let active = self.log_filter == f;
+                    if icon_btn(
+                        ui,
+                        Icon::None,
+                        label,
+                        true,
+                        if active {
+                            BtnStyle::Secondary
+                        } else {
+                            BtnStyle::Ghost
+                        },
+                        0.0,
+                        22.0,
+                        11.5,
+                    )
+                    .clicked()
+                    {
+                        self.log_filter = f;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_btn(ui, Icon::Download, "导出", true, BtnStyle::Ghost, 0.0, 22.0, 11.5)
+                        .clicked()
+                    {
+                        export_log = true;
+                    }
+                    if icon_btn(ui, Icon::Cancel, "清空", true, BtnStyle::Ghost, 0.0, 22.0, 11.5)
+                        .clicked()
+                    {
+                        clear_log = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            egui::Frame::new()
+                .fill(log_bg())
+                .stroke(egui::Stroke::new(1.0_f32, border()))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    let h = (ui.available_height() - 10.0).max(50.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("log_drawer_scroll")
+                        .stick_to_bottom(true)
+                        .max_height(h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let filtered: Vec<&LogEntry> = self
+                                .log_entries
+                                .iter()
+                                .filter(|e| match self.log_filter {
+                                    LogFilter::All => true,
+                                    LogFilter::Warn => e.level == "WARN" || e.level == "ERROR",
+                                    LogFilter::Error => e.level == "ERROR",
+                                })
+                                .collect();
+                            if filtered.is_empty() {
+                                ui.label(egui::RichText::new("暂无匹配日志").size(11.5).color(muted()));
+                            }
+                            for e in filtered {
+                                let c = match e.level.as_str() {
+                                    "WARN" => warn(),
+                                    "ERROR" => error(),
+                                    "SUCCESS" => success(),
+                                    _ => text_color(),
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "[{}] [{}] {}",
+                                            e.time, e.level, e.message
+                                        ))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(c),
+                                    )
+                                    .selectable(true),
+                                );
+                            }
+                        });
+                });
+        }
+
+        if clear_log {
+            self.log_entries.clear();
+        }
+        if export_log {
+            self.export_log();
+        }
+        if let Some(act) = action {
+            match act {
+                "export" => self.start_export(false),
+                "retry_failed" => self.start_export(true),
+                "cancel" => self.cancel_export(),
+                "play" => {
+                    if let Some(out) = &self.outcome {
+                        if let Err(e) = Self::play_video(&out.last_video) {
+                            self.show_dialog(DialogKind::Warn, "提示", &e);
+                        }
+                    }
+                }
+                "open_dir" => {
+                    if let Some(out) = &self.outcome {
+                        let target = if out.total_jobs == 1 && !out.last_video.is_empty() {
+                            out.last_video.clone()
+                        } else {
+                            out.last_dir.clone()
+                        };
+                        Self::open_in_explorer(&target);
+                    }
+                }
+                "details" => {
+                    if let Some(out) = &self.outcome {
+                        let detail = out.detail.clone();
+                        let kind = if out.failed > 0 {
+                            DialogKind::Warn
+                        } else {
+                            DialogKind::Info
+                        };
+                        self.show_dialog(kind, "导出结果详情", &detail);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ------------------------- Modals & Overlays -------------------------
+
+    fn draw_enlarge_preview(&mut self, ctx: &egui::Context) {
+        if !self.enlarge_preview {
+            return;
+        }
+        let mut open = true;
+        let texture = self.preview_texture.clone();
+        let (frame_total, filename) = self
+            .selected_item()
+            .and_then(|i| i.scan.as_ref())
+            .map(|s| {
+                let idx = self.preview_index.min(s.frames.len().saturating_sub(1));
+                let name = s
+                    .frames
+                    .get(idx)
+                    .map(|f| f.filename.clone())
+                    .unwrap_or_default();
+                (s.frames.len(), name)
+            })
+            .unwrap_or((0, String::new()));
+        let mut new_idx = self.preview_index;
+        let mut changed = false;
+
+        let title = if filename.is_empty() {
+            "放大预览".to_string()
+        } else {
+            format!("放大预览 · {filename}")
+        };
+
+        egui::Window::new(title)
+            .id(egui::Id::new("enlarge_preview_win"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(egui::vec2(920.0, 660.0))
+            .min_size(egui::vec2(520.0, 380.0))
+            .show(ctx, |ui| {
+                let w = ui.available_width().max(200.0);
+                let h = (ui.available_height() - 40.0).max(200.0);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 6.0, canvas_bg());
+                if let Some(tex) = &texture {
+                    Self::draw_preview_texture(rect, tex, &painter);
+                } else {
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "正在加载预览...",
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::from_rgb(0xC7, 0xD2, 0xE0),
+                    );
+                }
+                if frame_total > 0 {
+                    ui.add_space(6.0);
+                    let last = frame_total - 1;
+                    new_idx = new_idx.min(last);
+                    let enabled = frame_total > 1;
+                    ui.horizontal(|ui| {
+                        if icon_btn(
+                            ui,
+                            Icon::ChevronLeft,
+                            "",
+                            enabled && new_idx > 0,
+                            BtnStyle::Secondary,
+                            28.0,
+                            26.0,
+                            11.0,
+                        )
+                        .clicked()
+                        {
+                            new_idx = new_idx.saturating_sub(1);
+                            changed = true;
+                        }
+                        let sw = (ui.available_width() - 122.0).max(100.0);
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width = sw;
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Slider::new(&mut new_idx, 0..=last)
+                                        .show_value(false)
+                                        .trailing_fill(true),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        if icon_btn(
+                            ui,
+                            Icon::ChevronRight,
+                            "",
+                            enabled && new_idx < last,
+                            BtnStyle::Secondary,
+                            28.0,
+                            26.0,
+                            11.0,
+                        )
+                        .clicked()
+                        {
+                            new_idx = (new_idx + 1).min(last);
+                            changed = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{} / {}", new_idx + 1, frame_total))
+                                .monospace()
+                                .size(12.0)
+                                .color(muted()),
+                        );
+                    });
+                }
+            });
+        if changed {
+            self.schedule_preview_frame(new_idx);
+        }
+        self.enlarge_preview = open;
+    }
+
+    fn draw_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut reset = false;
+        let mut pick_batch_out = false;
+        let mut clear_batch_out = false;
+        let mut open_config_dir = false;
+        let mut dark = self.config.dark_mode;
+        let mut dark_changed = false;
+        let mut batch_out_changed = false;
+        let config_path = get_config_path().to_string_lossy().to_string();
+
+        // Semi-transparent modal backdrop (click outside to dismiss)
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("settings_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                let scrim = if is_dark() {
+                    egui::Color32::from_rgba_unmultiplied(6, 9, 14, 155)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(15, 23, 42, 100)
+                };
+                ui.painter().rect_filled(rect, 0.0, scrim);
+                if resp.clicked() {
+                    open = false;
+                }
+            });
+
+        let draw_keycap = |ui: &mut egui::Ui, label: &str| {
+            let font = egui::FontId::new(11.0, egui::FontFamily::Monospace);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font, text_color());
+            let desired = egui::vec2((galley.size().x + 12.0).max(28.0), 22.0);
+            let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let kbd_bg = if is_dark() {
+                    egui::Color32::from_rgb(0x1F, 0x27, 0x33)
+                } else {
+                    egui::Color32::WHITE
+                };
+                let p = ui.painter();
+                p.rect_filled(rect, egui::CornerRadius::same(5), kbd_bg);
+                p.rect_stroke(
+                    rect,
+                    egui::CornerRadius::same(5),
+                    egui::Stroke::new(1.0_f32, input_border()),
+                    egui::StrokeKind::Inside,
+                );
+                // Subtle bottom keycap bevel
+                p.line_segment(
+                    [
+                        egui::pos2(rect.min.x + 3.0, rect.max.y - 1.0),
+                        egui::pos2(rect.max.x - 3.0, rect.max.y - 1.0),
+                    ],
+                    egui::Stroke::new(1.5_f32, input_border()),
+                );
+                p.galley(
+                    egui::pos2(
+                        rect.center().x - galley.size().x / 2.0,
+                        rect.center().y - galley.size().y / 2.0 - 0.5,
+                    ),
+                    galley,
+                    text_color(),
+                );
+            }
+        };
+
+        let group_frame = || {
+            egui::Frame::new()
+                .fill(surface_alt())
+                .stroke(egui::Stroke::new(1.0_f32, border()))
+                .corner_radius(egui::CornerRadius::same(9))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+        };
+
+        egui::Window::new("偏好设置")
+            .id(egui::Id::new("settings_modal"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(500.0)
+            .min_width(500.0)
+            .max_width(500.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(surface())
+                    .stroke(egui::Stroke::new(1.0_f32, border()))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 14],
+                        blur: 32,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(if is_dark() { 140 } else { 55 }),
+                    })
+                    .inner_margin(0.0),
+            )
+            .show(ctx, |ui| {
+                // Header
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(18, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("偏好设置")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(text_color()),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if icon_btn(
+                                        ui,
+                                        Icon::Cancel,
+                                        "",
+                                        true,
+                                        BtnStyle::Ghost,
+                                        26.0,
+                                        26.0,
+                                        12.0,
+                                    )
+                                    .on_hover_text("关闭 (Esc)")
+                                    .clicked()
+                                    {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                // 1px header divider
+                let (div_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(div_rect, 0.0, border());
+
+                // Body
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(18, 14))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+
+                        // Group 1: General
+                        section_heading(ui, "通用");
+                        ui.add_space(4.0);
+                        group_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            // Theme row
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        egui::RichText::new("界面主题")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(text_color()),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("切换浅色或深色工作区外观")
+                                            .size(11.0)
+                                            .color(muted()),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(surface())
+                                            .stroke(egui::Stroke::new(1.0_f32, input_border()))
+                                            .corner_radius(egui::CornerRadius::same(7))
+                                            .inner_margin(egui::Margin::same(2))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                                    if icon_btn(
+                                                        ui,
+                                                        Icon::None,
+                                                        "深色",
+                                                        true,
+                                                        if dark {
+                                                            BtnStyle::Primary
+                                                        } else {
+                                                            BtnStyle::Ghost
+                                                        },
+                                                        48.0,
+                                                        24.0,
+                                                        12.0,
+                                                    )
+                                                    .clicked()
+                                                        && !dark
+                                                    {
+                                                        dark = true;
+                                                        dark_changed = true;
+                                                    }
+                                                    if icon_btn(
+                                                        ui,
+                                                        Icon::None,
+                                                        "浅色",
+                                                        true,
+                                                        if !dark {
+                                                            BtnStyle::Primary
+                                                        } else {
+                                                            BtnStyle::Ghost
+                                                        },
+                                                        48.0,
+                                                        24.0,
+                                                        12.0,
+                                                    )
+                                                    .clicked()
+                                                        && dark
+                                                    {
+                                                        dark = false;
+                                                        dark_changed = true;
+                                                    }
+                                                });
+                                            });
+                                    },
+                                );
+                            });
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            // Batch default output dir row
+                            ui.label(
+                                egui::RichText::new("批量默认输出目录")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(text_color()),
+                            );
+                            ui.label(
+                                egui::RichText::new("导入多个子文件夹时的默认视频保存位置")
+                                    .size(11.0)
+                                    .color(muted()),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let has_dir = !self.batch_output_dir.trim().is_empty();
+                                let extra_w = if has_dir { 108.0 } else { 76.0 };
+                                let w = (ui.available_width() - extra_w).max(160.0);
+                                let resp = ui.add_sized(
+                                    [w, 30.0],
+                                    egui::TextEdit::singleline(&mut self.batch_output_dir)
+                                        .hint_text(
+                                            egui::RichText::new("留空则默认输出到批量根目录")
+                                                .color(muted()),
+                                        )
+                                        .vertical_align(egui::Align::Center),
+                                );
+                                if resp.changed() {
+                                    batch_out_changed = true;
+                                }
+                                if has_dir
+                                    && icon_btn(
+                                        ui,
+                                        Icon::Cancel,
+                                        "",
+                                        true,
+                                        BtnStyle::Secondary,
+                                        28.0,
+                                        30.0,
+                                        11.0,
+                                    )
+                                    .on_hover_text("清空自定义目录")
+                                    .clicked()
+                                {
+                                    clear_batch_out = true;
+                                }
+                                if icon_btn(
+                                    ui,
+                                    Icon::Folder,
+                                    "选择",
+                                    true,
+                                    BtnStyle::Secondary,
+                                    66.0,
+                                    30.0,
+                                    12.0,
+                                )
+                                .clicked()
+                                {
+                                    pick_batch_out = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Group 2: Shortcuts (2x2 Keycap Grid)
+                        section_heading(ui, "快捷键");
+                        ui.add_space(4.0);
+                        group_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let (k_open, k_run) = if cfg!(target_os = "macos") {
+                                ("⌘ O", "⌘ ↵")
+                            } else {
+                                ("Ctrl+O", "Ctrl+Enter")
+                            };
+                            let rows = [
+                                ("添加目录", k_open, "开始导出", k_run),
+                                ("取消 / 关闭", "Esc", "逐帧预览", "← / →"),
+                            ];
+                            for (row_idx, (l1, k1, l2, k2)) in rows.iter().enumerate() {
+                                if row_idx > 0 {
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                }
+                                ui.columns(2, |cols| {
+                                    cols[0].horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(*l1).size(12.5).color(text_color()),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add_space(6.0);
+                                                draw_keycap(ui, k1);
+                                            },
+                                        );
+                                    });
+                                    cols[1].horizontal(|ui| {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(*l2).size(12.5).color(text_color()),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                draw_keycap(ui, k2);
+                                            },
+                                        );
+                                    });
+                                });
+                            }
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Group 3: Storage
+                        section_heading(ui, "存储");
+                        ui.add_space(4.0);
+                        group_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("配置文件位置")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(text_color()),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 92.0).max(160.0);
+                                egui::Frame::new()
+                                    .fill(input_bg())
+                                    .stroke(egui::Stroke::new(1.0_f32, input_border()))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width((w - 18.0).max(120.0));
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&config_path)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(text_color()),
+                                            )
+                                            .truncate()
+                                            .selectable(true),
+                                        )
+                                        .on_hover_text(&config_path);
+                                    });
+                                if icon_btn(
+                                    ui,
+                                    Icon::Folder,
+                                    "打开目录",
+                                    true,
+                                    BtnStyle::Secondary,
+                                    82.0,
+                                    28.0,
+                                    12.0,
+                                )
+                                .clicked()
+                                {
+                                    open_config_dir = true;
+                                }
+                            });
+                        });
+                    });
+
+                // Footer strip
+                let (fdiv_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(fdiv_rect, 0.0, border());
+                egui::Frame::new()
+                    .fill(surface_alt())
+                    .corner_radius(egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 12,
+                        se: 12,
+                    })
+                    .inner_margin(egui::Margin::symmetric(18, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("TIF → AVI Converter")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(text_color()),
+                            );
+                            ui.label(egui::RichText::new("· v0.2.0").size(12.0).color(muted()));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if icon_btn(
+                                        ui,
+                                        Icon::Refresh,
+                                        "恢复默认参数",
+                                        true,
+                                        BtnStyle::Secondary,
+                                        0.0,
+                                        28.0,
+                                        12.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        reset = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+
+        self.settings_open = open;
+        if dark_changed {
+            self.config.dark_mode = dark;
+            set_dark_mode(dark);
+            configure_style(ctx);
+            save_config(&self.config, None);
+            ctx.request_repaint();
+        }
+        if batch_out_changed {
+            self.config.batch_output_dir = self.batch_output_dir.clone();
+            save_config(&self.config, None);
+        }
+        if clear_batch_out {
+            self.batch_output_dir.clear();
+            self.config.batch_output_dir.clear();
+            save_config(&self.config, None);
+        }
+        if pick_batch_out {
+            self.browse_batch_output_dir();
+        }
+        if open_config_dir {
+            Self::open_in_explorer(&config_path);
+        }
+        if reset {
+            self.reset_defaults();
+        }
+    }
 
     fn draw_dialog(&mut self, ctx: &egui::Context) {
-        let dialog = match self.dialog.clone() {
-            Some(d) => d,
-            None => return,
+        let Some(dialog) = self.dialog.clone() else {
+            return;
         };
         let mut close = false;
         let mut exit = false;
@@ -2236,24 +4151,35 @@ impl TifToAviApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_max_width(540.0);
-                ui.add_space(4.0);
+                ui.set_max_width(520.0);
                 let color = match dialog.kind {
                     DialogKind::Error => error(),
                     DialogKind::Warn => warn(),
                     _ => text_color(),
                 };
-                ui.add(egui::Label::new(egui::RichText::new(&dialog.message).color(color)));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(&dialog.message).color(color),
+                        ));
+                    });
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if dialog.kind == DialogKind::ConfirmExit {
-                        if secondary_button(ui, "取消") {
-                            close = true;
-                        }
-                        if danger_icon_button(ui, Icon::Cancel, "退出") {
+                        if icon_btn(ui, Icon::Cancel, "退出", true, BtnStyle::Danger, 0.0, 30.0, 12.5)
+                            .clicked()
+                        {
                             exit = true;
                         }
-                    } else if secondary_button(ui, "确定") {
+                        if icon_btn(ui, Icon::None, "取消", true, BtnStyle::Secondary, 0.0, 30.0, 12.5)
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    } else if icon_btn(ui, Icon::None, "确定", true, BtnStyle::Primary, 72.0, 30.0, 12.5)
+                        .clicked()
+                    {
                         close = true;
                     }
                 });
@@ -2268,1567 +4194,23 @@ impl TifToAviApp {
         }
     }
 
-    fn draw_settings_window(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
-            return;
-        }
-        let mut open = true;
-        let mut reset = false;
-        let mut dark = self.config.dark_mode;
-        let mut dark_changed = false;
-        let config_path = get_config_path().to_string_lossy().to_string();
-        egui::Window::new("设置")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(440.0)
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("外观")
-                        .size(12.5)
-                        .color(muted()),
-                );
-                if ui.checkbox(&mut dark, "深色模式").changed() {
-                    dark_changed = true;
-                }
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("快捷键")
-                        .size(12.5)
-                        .color(muted()),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Ctrl/Cmd+O 选择目录 · Ctrl/Cmd+Enter 开始转换 · Esc 取消转换 · 左右方向键逐帧预览",
-                    )
-                    .size(12.0)
-                    .color(muted()),
-                );
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("配置文件")
-                        .size(12.5)
-                        .color(muted()),
-                );
-                ui.add(egui::Label::new(
-                    egui::RichText::new(&config_path).monospace().size(12.0),
-                ));
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("TIF → AVI Converter 0.2.0")
-                        .strong()
-                        .color(text_color()),
-                );
-                ui.label(
-                    egui::RichText::new("Rust + egui 重构版 · 单文件夹与批量转换")
-                        .size(12.0)
-                        .color(muted()),
-                );
-                ui.add_space(10.0);
-                if secondary_icon_button(ui, Icon::Refresh, "恢复默认参数") {
-                    reset = true;
-                }
-            });
-        self.settings_open = open;
-        if dark_changed {
-            self.config.dark_mode = dark;
-            set_dark_mode(dark);
-            configure_style(ctx);
-            save_config(&self.config, None);
-            ctx.request_repaint();
-        }
-        if reset {
-            self.reset_default_parameters();
-        }
-    }
-
-    fn draw_enlarge_preview(&mut self, ctx: &egui::Context) {
-        if !self.enlarge_preview {
-            return;
-        }
-        let mut open = true;
-        let texture = self.preview_texture.clone();
-        let filename = self.preview_filename.clone();
-        egui::Window::new(format!("序列预览 · {filename}"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_size(egui::vec2(920.0, 640.0))
-            .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(880.0, 560.0),
-                    egui::Sense::hover(),
-                );
-                let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 8.0, preview_bg());
-                if let Some(tex) = &texture {
-                    let size = tex.size_vec2();
-                    let scale = ((rect.width() - 16.0) / size.x)
-                        .min((rect.height() - 16.0) / size.y)
-                        .min(1.0);
-                    let draw_size = size * scale;
-                    let img_rect = egui::Rect::from_center_size(rect.center(), draw_size);
-                    painter.image(
-                        tex.id(),
-                        img_rect,
-                        egui::Rect::from_min_max(
-                            egui::pos2(0.0, 0.0),
-                            egui::pos2(1.0, 1.0),
-                        ),
-                        egui::Color32::WHITE,
-                    );
-                }
-            });
-        self.enlarge_preview = open;
-    }
-
-    fn draw_preview_texture(
-        rect: egui::Rect,
-        texture: &egui::TextureHandle,
-        painter: &egui::Painter,
-    ) {
-        let size = texture.size_vec2();
-        let max_w = (rect.width() - 24.0).max(1.0);
-        let max_h = (rect.height() - 24.0).max(1.0);
-        let scale = (max_w / size.x).min(max_h / size.y).min(1.0);
-        let draw_size = size * scale;
-        let img_rect = egui::Rect::from_center_size(rect.center(), draw_size);
-        painter.image(
-            texture.id(),
-            img_rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-    }
-
-    // ------------------------- Top toolbar -------------------------
-
-    fn draw_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("TIF → AVI")
-                    .size(18.0)
-                    .strong()
-                    .color(text_color()),
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.running && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.show_dialog(
+                DialogKind::ConfirmExit,
+                "确认退出",
+                "当前仍有视频导出任务正在运行，确定要取消并退出吗？",
             );
-            ui.add_space(18.0);
-            if tab_button(ui, Icon::Folder, "单文件夹", self.tab == Tab::Single) {
-                self.tab = Tab::Single;
-            }
-            if tab_button(ui, Icon::List, "批量转换", self.tab == Tab::Batch) {
-                self.tab = Tab::Batch;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ghost_button(ui, Icon::Settings, "设置") {
-                    self.settings_open = true;
-                }
-            });
-        });
-    }
-
-    // ------------------------- Single tab -------------------------
-
-    fn draw_single_tab(&mut self, _ctx: &egui::Context, ui: &mut egui::Ui) {
-        let viewport_h = ui.available_height();
-        egui::ScrollArea::vertical()
-            .id_salt("single_tab_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let mut pick_input = false;
-                let mut scan_now = false;
-
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(62.0, 36.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(
-                                egui::RichText::new("输入目录")
-                                    .size(13.0)
-                                    .color(muted()),
-                            );
-                        },
-                    );
-                    let field_w = (ui.available_width() - 100.0).max(160.0);
-                    let full_input = self.input_folder.trim().to_string();
-                    let resp = ui
-                        .add_sized(
-                            [field_w, 36.0],
-                            egui::TextEdit::singleline(&mut self.input_folder)
-                                .hint_text("选择或拖入包含 TIF 序列的文件夹")
-                                .vertical_align(egui::Align::Center),
-                        )
-                        .on_hover_text(if full_input.is_empty() {
-                            "输入目录"
-                        } else {
-                            &full_input
-                        });
-                    if resp.changed() {
-                        self.outcome = None;
-                    }
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        scan_now = true;
-                    }
-                    if secondary_icon_button(ui, Icon::Folder, "选择目录") {
-                        pick_input = true;
-                    }
-                });
-
-                if pick_input {
-                    self.browse_input_folder();
-                }
-                if scan_now {
-                    self.request_single_scan(false, false);
-                }
-
-                if self.drag_hover {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("松开鼠标即可载入文件夹")
-                            .color(primary())
-                            .strong(),
-                    );
-                }
-
-                ui.add_space(10.0);
-
-                let workspace_h = (viewport_h - 64.0).max(420.0);
-                let total_w = ui.available_width();
-                let spacing = ui.spacing().item_spacing.x;
-                let gap = 16.0;
-                let usable = (total_w - gap - spacing * 2.0 - 2.0).max(600.0);
-                let left_w = (usable * 0.36).floor().max(300.0);
-                let right_w = (usable - left_w).max(300.0);
-
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(left_w, workspace_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(left_w);
-                            ui.set_max_width(left_w);
-                            self.draw_single_settings(ui, workspace_h);
-                        },
-                    );
-                    ui.add_space(gap);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(right_w, workspace_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(right_w);
-                            ui.set_max_width(right_w);
-                            self.draw_single_preview(ui);
-                        },
-                    );
-                });
-            });
-    }
-
-    fn draw_single_settings(&mut self, ui: &mut egui::Ui, workspace_h: f32) {
-        let mut pick_output = false;
-        let mut chosen_prefix: Option<String> = None;
-        let mut scan_prefix = false;
-        let mut fps_preset: Option<&'static str> = None;
-        let mut chosen_codec: Option<String> = None;
-
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height((workspace_h - 40.0).max(280.0));
-            ui.label(
-                egui::RichText::new("转换设置")
-                    .size(15.5)
-                    .strong()
-                    .color(text_color()),
-            );
-            ui.add_space(6.0);
-
-            field_label(ui, "文件前缀");
-            ui.horizontal(|ui| {
-                let edit_w = (ui.available_width() - 40.0).max(120.0);
-                let resp = ui.add_sized(
-                    [edit_w, 34.0],
-                    egui::TextEdit::singleline(&mut self.prefix)
-                        .hint_text("自动识别")
-                        .vertical_align(egui::Align::Center),
-                );
-                if resp.changed() {
-                    self.outcome = None;
-                }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    scan_prefix = true;
-                }
-                egui::ComboBox::from_id_salt("prefix_pick")
-                    .width(32.0)
-                    .selected_text("")
-                    .show_ui(ui, |ui| {
-                        for p in &self.detected_prefixes.clone() {
-                            if ui.selectable_label(self.prefix == *p, p).clicked() {
-                                chosen_prefix = Some(p.clone());
-                            }
-                        }
-                        if ui
-                            .selectable_label(
-                                self.prefix == ALL_PREFIX_LABEL,
-                                ALL_PREFIX_LABEL,
-                            )
-                            .clicked()
-                        {
-                            chosen_prefix = Some(ALL_PREFIX_LABEL.to_string());
-                        }
-                    });
-            });
-
-            ui.add_space(8.0);
-            field_label(ui, "视频帧率");
-            ui.horizontal(|ui| {
-                let resp = ui.add_sized(
-                    [86.0, 34.0],
-                    egui::TextEdit::singleline(&mut self.fps_text)
-                        .vertical_align(egui::Align::Center),
-                );
-                if resp.changed() {
-                    self.outcome = None;
-                    self.refresh_duration_estimate();
-                }
-                egui::ComboBox::from_id_salt("fps_pick")
-                    .width(32.0)
-                    .selected_text("")
-                    .show_ui(ui, |ui| {
-                        for p in ["10", "15", "24", "25", "30", "60"] {
-                            if ui
-                                .selectable_label(self.fps_text.trim() == p, p)
-                                .clicked()
-                            {
-                                fps_preset = Some(p);
-                            }
-                        }
-                    });
-                ui.label(egui::RichText::new("FPS").size(12.5).color(muted()));
-            });
-
-            ui.add_space(8.0);
-            field_label(ui, "视频编码");
-            egui::ComboBox::from_id_salt("codec_pick")
-                .selected_text(codec_display(&self.codec))
-                .width(ui.available_width().max(160.0))
-                .show_ui(ui, |ui| {
-                    for (label, value) in CODEC_OPTIONS {
-                        if ui
-                            .selectable_label(self.codec == value, label)
-                            .clicked()
-                        {
-                            chosen_codec = Some(value.to_string());
-                        }
-                    }
-                });
-
-            ui.add_space(6.0);
-            egui::CollapsingHeader::new(
-                egui::RichText::new("高级设置").size(13.0).color(text_color()),
-            )
-            .default_open(false)
-            .show(ui, |ui| {
-                if ui
-                    .checkbox(&mut self.resize_to_first, "尺寸不一致时自动缩放")
-                    .changed()
-                {
-                    self.outcome = None;
-                }
-                if ui
-                    .checkbox(&mut self.verify_output, "转换后校验视频完整性")
-                    .changed()
-                {
-                    self.outcome = None;
-                }
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new("编码策略")
-                        .size(12.0)
-                        .color(muted()),
-                );
-                ui.label(
-                    egui::RichText::new("MJPG → DIVX → IYUV → XVID")
-                        .monospace()
-                        .size(12.0)
-                        .color(muted()),
-                );
-            });
-
-            ui.add_space(6.0);
-            field_label(ui, "输出文件");
-            let full_path = self.output_video.trim().to_string();
-            let mut filename = if full_path.is_empty() {
-                String::new()
-            } else {
-                Path::new(&full_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&full_path)
-                    .to_string()
-            };
-            ui.horizontal(|ui| {
-                let edit_w = (ui.available_width() - 42.0).max(120.0);
-                let tooltip = if full_path.is_empty() {
-                    "输出文件完整路径".to_string()
-                } else {
-                    full_path.clone()
-                };
-                let resp = ui
-                    .add_sized(
-                        [edit_w, 34.0],
-                        egui::TextEdit::singleline(&mut filename)
-                            .hint_text("输出文件名.avi")
-                            .vertical_align(egui::Align::Center),
-                    )
-                    .on_hover_text(tooltip);
-                if resp.changed() {
-                    let new_name = filename.trim();
-                    if new_name.is_empty() {
-                        self.output_video.clear();
-                    } else {
-                        let parent = Path::new(&full_path).parent();
-                        self.output_video = match parent {
-                            Some(p) if !p.as_os_str().is_empty() => {
-                                p.join(new_name).to_string_lossy().to_string()
-                            }
-                            _ => new_name.to_string(),
-                        };
-                    }
-                    self.outcome = None;
-                }
-                if icon_button_response(
-                    ui,
-                    Icon::More,
-                    "",
-                    true,
-                    BtnStyle::Secondary,
-                    34.0,
-                    34.0,
-                    12.0,
-                )
-                .on_hover_text("选择输出位置")
-                .clicked()
-                {
-                    pick_output = true;
-                }
-            });
-        });
-
-        if let Some(p) = chosen_prefix {
-            self.prefix = p;
-            self.outcome = None;
-            self.request_single_scan(false, false);
-        }
-        if scan_prefix {
-            self.request_single_scan(false, false);
-        }
-        if let Some(p) = fps_preset {
-            self.fps_text = p.to_string();
-            self.outcome = None;
-            self.refresh_duration_estimate();
-        }
-        if let Some(codec) = chosen_codec {
-            self.codec = codec;
-            self.outcome = None;
-        }
-        if pick_output {
-            self.browse_output_video();
-        }
-    }
-
-    fn draw_single_preview(&mut self, ui: &mut egui::Ui) {
-        let mut pick_input = false;
-        let mut enlarge = false;
-        let mut new_preview_index = self.preview_index;
-        let frame_total = self
-            .current_scan
-            .as_ref()
-            .map(|scan| scan.frames.len())
-            .unwrap_or(0);
-        let full_filename = self.preview_filename.clone();
-
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("序列预览")
-                        .size(15.5)
-                        .strong()
-                        .color(text_color()),
-                );
-                if self.preview_loading && !self.single_scanning {
-                    ui.spinner();
-                }
-                if !full_filename.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(shorten_text(&full_filename, 34))
-                                .size(12.0)
-                                .color(muted()),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&full_filename);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let enabled = self.preview_texture.is_some() && !self.single_scanning;
-                    if icon_button_response(
-                        ui,
-                        Icon::Expand,
-                        "放大",
-                        enabled,
-                        BtnStyle::Ghost,
-                        0.0,
-                        24.0,
-                        12.0,
-                    )
-                    .on_hover_text("放大预览")
-                    .clicked()
-                    {
-                        enlarge = true;
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-            let preview_h = (ui.available_height() - 122.0).max(220.0);
-            let width = ui.available_width().max(200.0);
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(width, preview_h),
-                egui::Sense::hover(),
-            );
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 8.0, preview_bg());
-
-            if self.drag_hover {
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "松开以载入 TIF 文件夹",
-                    egui::FontId::proportional(17.0),
-                    primary_disabled(),
-                );
-            } else if self.single_scanning {
-                let y_offset = rect.center().y - 10.0;
-                painter.text(
-                    egui::pos2(rect.center().x, y_offset),
-                    egui::Align2::CENTER_CENTER,
-                    "正在扫描序列...",
-                    egui::FontId::proportional(14.0),
-                    egui::Color32::from_rgb(0xC7, 0xD2, 0xE0),
-                );
-            } else if let Some(texture) = &self.preview_texture {
-                Self::draw_preview_texture(rect, texture, &painter);
-            } else {
-                let center = rect.center();
-                let message = if let Some(err) = &self.preview_error {
-                    format!("无法加载预览\n{err}")
-                } else if self.preview_loading {
-                    "正在加载预览...".to_string()
-                } else {
-                    "将 TIF 文件夹拖放到这里".to_string()
-                };
-                if self.preview_error.is_none() {
-                    let icon_center = center + egui::vec2(0.0, -46.0);
-                    let icon_color = egui::Color32::from_rgb(0x8A, 0x96, 0xA8);
-                    let stroke = egui::Stroke::new(2.0_f32, icon_color);
-                    painter.circle_stroke(icon_center, 22.0, stroke);
-                    painter.line_segment(
-                        [
-                            icon_center + egui::vec2(0.0, -10.0),
-                            icon_center + egui::vec2(0.0, 10.0),
-                        ],
-                        stroke,
-                    );
-                    painter.line_segment(
-                        [
-                            icon_center + egui::vec2(-7.0, 3.0),
-                            icon_center + egui::vec2(0.0, 10.0),
-                        ],
-                        stroke,
-                    );
-                    painter.line_segment(
-                        [
-                            icon_center + egui::vec2(7.0, 3.0),
-                            icon_center + egui::vec2(0.0, 10.0),
-                        ],
-                        stroke,
-                    );
-                }
-                painter.text(
-                    center,
-                    egui::Align2::CENTER_CENTER,
-                    message,
-                    egui::FontId::proportional(15.0),
-                    egui::Color32::from_rgb(0xE2, 0xE8, 0xF0),
-                );
-                if self.preview_error.is_none() && !self.preview_loading {
-                    let btn_rect = egui::Rect::from_center_size(
-                        center + egui::vec2(0.0, 52.0),
-                        egui::vec2(136.0, 38.0),
-                    );
-                    let resp = ui.put(
-                        btn_rect,
-                        egui::Button::new(
-                            egui::RichText::new("选择文件夹")
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(primary())
-                        .stroke(egui::Stroke::NONE)
-                        .min_size(egui::vec2(136.0, 38.0)),
-                    );
-                    if resp.clicked() {
-                        pick_input = true;
-                    }
-                    painter.text(
-                        center + egui::vec2(0.0, 94.0),
-                        egui::Align2::CENTER_CENTER,
-                        "支持 .tif / .tiff 图像序列",
-                        egui::FontId::proportional(12.0),
-                        egui::Color32::from_rgb(0x8A, 0x96, 0xA8),
-                    );
-                }
-            }
-
-            ui.add_space(6.0);
-
-            // Frame slider row
-            if frame_total > 0 {
-                let last = frame_total - 1;
-                new_preview_index = new_preview_index.min(last);
-                let mut slider_changed = false;
-                let enabled = frame_total > 1 && !self.single_scanning;
-                ui.horizontal(|ui| {
-                    if icon_button_response(
-                        ui,
-                        Icon::ChevronLeft,
-                        "",
-                        enabled && new_preview_index > 0,
-                        BtnStyle::Secondary,
-                        28.0,
-                        28.0,
-                        12.0,
-                    )
-                    .on_hover_text("上一帧 (←)")
-                    .clicked()
-                    {
-                        new_preview_index = new_preview_index.saturating_sub(1);
-                        slider_changed = true;
-                    }
-                    let slider_w = (ui.available_width() - 118.0).max(100.0);
-                    ui.scope(|ui| {
-                        ui.spacing_mut().slider_width = slider_w;
-                        ui.spacing_mut().interact_size.y = 14.0;
-                        ui.visuals_mut().widgets.inactive.bg_fill = border();
-                        ui.visuals_mut().widgets.inactive.fg_stroke =
-                            egui::Stroke::new(1.5_f32, primary());
-                        ui.visuals_mut().widgets.hovered.bg_fill = primary();
-                        ui.visuals_mut().widgets.hovered.fg_stroke =
-                            egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
-                        ui.visuals_mut().widgets.active.bg_fill = primary();
-                        ui.visuals_mut().widgets.active.fg_stroke =
-                            egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
-                        let resp = ui.add_enabled(
-                            enabled,
-                            egui::Slider::new(&mut new_preview_index, 0..=last)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        );
-                        if resp.changed() {
-                            slider_changed = true;
-                        }
-                    });
-                    if icon_button_response(
-                        ui,
-                        Icon::ChevronRight,
-                        "",
-                        enabled && new_preview_index < last,
-                        BtnStyle::Secondary,
-                        28.0,
-                        28.0,
-                        12.0,
-                    )
-                    .on_hover_text("下一帧 (→)")
-                    .clicked()
-                    {
-                        new_preview_index = (new_preview_index + 1).min(last);
-                        slider_changed = true;
-                    }
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} / {}",
-                            new_preview_index + 1,
-                            frame_total
-                        ))
-                        .monospace()
-                        .size(12.0)
-                        .color(muted()),
-                    );
-                });
-                if slider_changed {
-                    self.pending_preview = Some((new_preview_index, Instant::now()));
-                    self.preview_index = new_preview_index;
-                    self.update_preview_filename_for_index(new_preview_index);
-                    self.preview_request_token += 1;
-                    if let Some(texture) = self.preview_cache.get(&new_preview_index) {
-                        self.preview_texture = Some(texture.clone());
-                        self.preview_loading = false;
-                        self.preview_error = None;
-                        self.pending_preview = None;
-                    } else {
-                        self.preview_loading = true;
-                    }
-                }
-            } else {
-                ui.add_space(28.0);
-            }
-
-            ui.add_space(6.0);
-
-            // Equal-width metrics row
-            let stats: [(&str, String); 3] = [
-                ("帧数", self.stat_count.clone()),
-                ("分辨率", self.stat_resolution.clone()),
-                ("预计时长", self.stat_duration.clone()),
-            ];
-            ui.columns(3, |columns| {
-                for (idx, (key, value)) in stats.iter().enumerate() {
-                    columns[idx].vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(value)
-                                .size(18.0)
-                                .strong()
-                                .monospace()
-                                .color(text_color()),
-                        );
-                        ui.label(
-                            egui::RichText::new(*key)
-                                .size(12.0)
-                                .color(muted()),
-                        );
-                    });
-                }
-            });
-
-            ui.add_space(4.0);
-            let (status_text, status_color) = if self.single_scanning {
-                ("正在扫描序列...".to_string(), muted())
-            } else if self.current_scan.is_some() {
-                let scan = self.current_scan.as_ref().unwrap();
-                if scan.missing_indices_count > 0 {
-                    (
-                        format!(
-                            "检测到 {} 个索引跳号（{} ~ {}）",
-                            scan.missing_indices_count, scan.start_index, scan.end_index
-                        ),
-                        warn(),
-                    )
-                } else {
-                    (
-                        format!(
-                            "序列连续，未检测到跳号（索引 {} ~ {}）",
-                            scan.start_index, scan.end_index
-                        ),
-                        success(),
-                    )
-                }
-            } else if let Some(err) = &self.preview_error {
-                (format!("扫描失败: {err}"), error())
-            } else {
-                ("等待选择输入目录".to_string(), muted())
-            };
-            ui.label(
-                egui::RichText::new(status_text)
-                    .size(12.5)
-                    .color(status_color),
-            );
-        });
-
-        if pick_input {
-            self.browse_input_folder();
-        }
-        if enlarge {
-            self.enlarge_preview = true;
-        }
-    }
-
-    // ------------------------- Batch tab -------------------------
-
-    fn draw_batch_tab(&mut self, ui: &mut egui::Ui) {
-        let viewport_h = ui.available_height();
-        egui::ScrollArea::vertical()
-            .id_salt("batch_tab_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let mut pick_root = false;
-                let mut pick_output = false;
-                let mut scan_now = false;
-                let mut chosen_codec: Option<String> = None;
-                let mut fps_preset: Option<&'static str> = None;
-
-                compact_card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(
-                        egui::RichText::new("批量目录设置")
-                            .size(15.0)
-                            .strong()
-                            .color(text_color()),
-                    );
-                    ui.add_space(0.0);
-                    let running = self.running.is_some();
-
-                    ui.add_enabled_ui(!running, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(56.0, 30.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new("根目录")
-                                            .size(13.0)
-                                            .color(muted()),
-                                    );
-                                },
-                            );
-                            let field_w = (ui.available_width() - 98.0).max(160.0);
-                            let resp = ui.add_sized(
-                                [field_w, 30.0],
-                                egui::TextEdit::singleline(&mut self.batch_root)
-                                    .hint_text("选择包含多个 TIF 序列子文件夹的根目录")
-                                    .vertical_align(egui::Align::Center),
-                            );
-                            if resp.changed() {
-                                self.outcome = None;
-                            }
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                scan_now = true;
-                            }
-                            if compact_secondary_icon_button(ui, Icon::Folder, "选择目录") {
-                                pick_root = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(56.0, 30.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new("输出到")
-                                            .size(13.0)
-                                            .color(muted()),
-                                    );
-                                },
-                            );
-                            let field_w = (ui.available_width() - 112.0).max(160.0);
-                            let resp = ui.add_sized(
-                                [field_w, 30.0],
-                                egui::TextEdit::singleline(&mut self.batch_output_dir)
-                                    .hint_text("默认输出到根目录")
-                                    .vertical_align(egui::Align::Center),
-                            );
-                            if resp.changed() {
-                                self.outcome = None;
-                            }
-                            if compact_secondary_icon_button(ui, Icon::Folder, "更改位置") {
-                                pick_output = true;
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("帧率").size(13.0).color(muted()));
-                            let resp = ui.add_sized(
-                                [70.0, 30.0],
-                                egui::TextEdit::singleline(&mut self.batch_fps_text)
-                                    .vertical_align(egui::Align::Center),
-                            );
-                            if resp.changed() {
-                                self.outcome = None;
-                            }
-                            egui::ComboBox::from_id_salt("batch_fps_pick")
-                                .width(30.0)
-                                .selected_text("")
-                                .show_ui(ui, |ui| {
-                                    for p in ["10", "15", "24", "25", "30", "60"] {
-                                        if ui
-                                            .selectable_label(self.batch_fps_text.trim() == p, p)
-                                            .clicked()
-                                        {
-                                            fps_preset = Some(p);
-                                        }
-                                    }
-                                });
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new("编码").size(13.0).color(muted()));
-                            egui::ComboBox::from_id_salt("batch_codec_pick")
-                                .selected_text(codec_display(&self.batch_codec))
-                                .width(160.0)
-                                .show_ui(ui, |ui| {
-                                    for (label, value) in CODEC_OPTIONS {
-                                        if ui
-                                            .selectable_label(
-                                                self.batch_codec == value,
-                                                label,
-                                            )
-                                            .clicked()
-                                        {
-                                            chosen_codec = Some(value.to_string());
-                                        }
-                                    }
-                                });
-                            ui.add_space(4.0);
-                            egui::CollapsingHeader::new(
-                                egui::RichText::new("高级设置").size(13.0).color(text_color()),
-                            )
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                if ui
-                                    .checkbox(
-                                        &mut self.batch_resize,
-                                        "尺寸不一致时自动缩放",
-                                    )
-                                    .changed()
-                                {
-                                    self.outcome = None;
-                                }
-                                if ui
-                                    .checkbox(
-                                        &mut self.batch_verify,
-                                        "转换后校验视频完整性",
-                                    )
-                                    .changed()
-                                {
-                                    self.outcome = None;
-                                }
-                            });
-                        });
-                    });
-                });
-
-                if pick_root {
-                    self.browse_batch_root();
-                }
-                if pick_output {
-                    self.browse_batch_output();
-                }
-                if scan_now {
-                    self.request_batch_scan(false);
-                }
-                if let Some(p) = fps_preset {
-                    self.batch_fps_text = p.to_string();
-                    self.outcome = None;
-                }
-                if let Some(codec) = chosen_codec {
-                    self.batch_codec = codec;
-                    self.outcome = None;
-                }
-
-                ui.add_space(8.0);
-
-                let total_tasks = self.batch_items.len();
-                let selected_count = self.batch_items.iter().filter(|i| i.selected).count();
-                let mut select_all = false;
-                let mut invert_selection = false;
-                let mut remove_selected = false;
-                let mut retry_failed = false;
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("转换队列  {total_tasks} 个任务"))
-                            .size(15.5)
-                            .strong()
-                            .color(text_color()),
-                    );
-                    if selected_count > 0 {
-                        ui.label(
-                            egui::RichText::new(format!("已选 {selected_count}"))
-                                .size(12.0)
-                                .color(muted()),
-                        );
-                    }
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let enabled = self.running.is_none() && !self.batch_scanning;
-                            if ui
-                                .add_enabled(
-                                    enabled && !self.batch_items.is_empty(),
-                                    egui::Button::new(
-                                        egui::RichText::new("移除").size(12.0),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                remove_selected = true;
-                            }
-                            if ui
-                                .add_enabled(
-                                    enabled && !self.batch_items.is_empty(),
-                                    egui::Button::new(
-                                        egui::RichText::new("反选").size(12.0),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                invert_selection = true;
-                            }
-                            if ui
-                                .add_enabled(
-                                    enabled && !self.batch_items.is_empty(),
-                                    egui::Button::new(
-                                        egui::RichText::new("全选").size(12.0),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                select_all = true;
-                            }
-                            if self.batch_items.iter().any(|i| i.status == "失败") {
-                                if ui
-                                    .add_enabled(
-                                        enabled,
-                                        egui::Button::new(
-                                            egui::RichText::new("仅重试失败")
-                                                .size(12.0)
-                                                .color(primary()),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    retry_failed = true;
-                                }
-                            }
-                        },
-                    );
-                });
-
-                ui.add_space(4.0);
-
-                let queue_height = (viewport_h - 206.0).max(200.0);
-                let batch_scanning = self.batch_scanning;
-                let batch_scan_error = self.batch_scan_error.clone();
-                let batch_empty = self.batch_items.is_empty();
-                let enabled = self.running.is_none();
-                let fps_for_estimate = Self::parse_fps(&self.batch_fps_text).unwrap_or(30.0);
-                let row_count = self.batch_items.len();
-                let items = &self.batch_items;
-                let mut toggle: Option<usize> = None;
-
-                compact_card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if batch_scanning {
-                        ui.add_space(20.0);
-                        ui.vertical_centered(|ui| {
-                            ui.spinner();
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("正在扫描子文件夹...")
-                                    .color(muted()),
-                            );
-                        });
-                        ui.add_space(20.0);
-                    } else if let Some(err) = &batch_scan_error {
-                        ui.add_space(12.0);
-                        ui.label(
-                            egui::RichText::new(format!("扫描失败: {err}"))
-                                .color(error()),
-                        );
-                        ui.add_space(12.0);
-                    } else if batch_empty {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                egui::RichText::new(
-                                    "选择根目录后自动扫描包含 TIF 序列的子文件夹",
-                                )
-                                .color(muted()),
-                            );
-                        });
-                        ui.add_space(24.0);
-                    } else {
-                        TableBuilder::new(ui)
-                            .striped(true)
-                            .resizable(false)
-                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                            .column(Column::exact(46.0))
-                            .column(Column::remainder().at_least(150.0))
-                            .column(Column::exact(84.0))
-                            .column(Column::exact(124.0))
-                            .column(Column::exact(88.0))
-                            .column(Column::remainder().at_least(110.0))
-                            .min_scrolled_height(queue_height)
-                            .max_scroll_height(queue_height)
-                            .header(28.0, |mut header| {
-                                let header_text = |text: &str| {
-                                    egui::RichText::new(text)
-                                        .size(12.0)
-                                        .color(muted())
-                                };
-                                header.col(|ui| {
-                                    ui.label(header_text("选择"));
-                                });
-                                header.col(|ui| {
-                                    ui.label(header_text("文件夹名称"));
-                                });
-                                header.col(|ui| {
-                                    ui.label(header_text("图像数量"));
-                                });
-                                header.col(|ui| {
-                                    ui.label(header_text("分辨率"));
-                                });
-                                header.col(|ui| {
-                                    ui.label(header_text("预计时长"));
-                                });
-                                header.col(|ui| {
-                                    ui.label(header_text("状态"));
-                                });
-                            })
-                            .body(|body| {
-                                body.rows(32.0, row_count, |mut row| {
-                                    let idx = row.index();
-                                    let item = &items[idx];
-                                    row.col(|ui| {
-                                        let mut selected = item.selected;
-                                        if ui
-                                            .add_enabled(
-                                                enabled,
-                                                egui::Checkbox::without_text(&mut selected),
-                                            )
-                                            .changed()
-                                        {
-                                            toggle = Some(idx);
-                                        }
-                                    });
-                                    row.col(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&item.info.folder_name)
-                                                    .strong()
-                                                    .color(text_color()),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&item.info.folder_name);
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{}",
-                                                item.info.file_count
-                                            ))
-                                            .monospace(),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        let res = if item.info.width > 0
-                                            && item.info.height > 0
-                                        {
-                                            format!(
-                                                "{} × {}",
-                                                item.info.width, item.info.height
-                                            )
-                                        } else {
-                                            "-".to_string()
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(res).monospace(),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        let seconds =
-                                            item.info.file_count as f64 / fps_for_estimate;
-                                        ui.label(
-                                            egui::RichText::new(format!("{seconds:.1} s"))
-                                                .monospace(),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        let (status_text, color) =
-                                            batch_status_display(item);
-                                        ui.horizontal(|ui| {
-                                            let (dot_rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(8.0, 8.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().circle_filled(
-                                                dot_rect.center(),
-                                                4.0,
-                                                color,
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(status_text)
-                                                    .color(color),
-                                            );
-                                        });
-                                    });
-                                });
-                            });
-                    }
-                });
-
-                if let Some(idx) = toggle {
-                    if let Some(item) = self.batch_items.get_mut(idx) {
-                        item.selected = !item.selected;
-                    }
-                }
-                if select_all {
-                    for item in &mut self.batch_items {
-                        item.selected = true;
-                    }
-                }
-                if invert_selection {
-                    for item in &mut self.batch_items {
-                        item.selected = !item.selected;
-                    }
-                }
-                if remove_selected {
-                    self.batch_items.retain(|item| !item.selected);
-                    self.outcome = None;
-                }
-                if retry_failed {
-                    self.retry_failed_batch();
-                }
-            });
-    }
-
-    // ------------------------- Bottom status bar & log -------------------------
-
-    fn single_ready_summary(&self) -> String {
-        if let Some(scan) = &self.current_scan {
-            let fps = Self::parse_fps(&self.fps_text).ok();
-            let duration = fps
-                .map(|f| format!("{:.1} 秒", scan.frames.len() as f64 / f))
-                .unwrap_or_else(|| "--".to_string());
-            let fps_text = fps
-                .map(format_fps_display)
-                .unwrap_or_else(|| "--".to_string());
-            format!(
-                "{} 帧 · 预计时长 {} · {} FPS · {}",
-                scan.frames.len(),
-                duration,
-                fps_text,
-                self.effective_codec()
-            )
-        } else {
-            "请选择包含 TIF 序列的文件夹".to_string()
-        }
-    }
-
-    fn draw_bottom_bar(&mut self, ui: &mut egui::Ui) {
-        let mut action: Option<&'static str> = None;
-        let mut clear_log = false;
-        let mut export_log = false;
-
-        let running_kind = self.running;
-        let outcome = self.outcome.clone();
-
-        if let Some(kind) = running_kind {
-            let pct = self.progress.clamp(0.0, 100.0);
-            ui.horizontal(|ui| {
-                let label = match kind {
-                    ActiveJob::Single => "正在转换",
-                    ActiveJob::Batch => "正在批量转换",
-                };
-                ui.label(
-                    egui::RichText::new(label)
-                        .size(14.0)
-                        .strong()
-                        .color(text_color()),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if danger_icon_button(ui, Icon::Cancel, "取消转换") {
-                        action = Some("cancel");
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("{pct:.0}%"))
-                            .monospace()
-                            .strong()
-                            .color(primary()),
-                    );
-                });
-            });
-            ui.add_space(4.0);
-            let bar_width = ui.available_width();
-            ui.add_sized(
-                [bar_width, 10.0],
-                egui::ProgressBar::new(pct / 100.0)
-                    .fill(primary())
-                    .corner_radius(5),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(&self.progress_text)
-                    .size(12.0)
-                    .color(muted()),
-            );
-        } else if let Some(out) = outcome {
-            ui.horizontal(|ui| {
-                let color = match out.kind {
-                    OutcomeKind::SingleDone | OutcomeKind::BatchDone => success(),
-                    OutcomeKind::SingleFailed => error(),
-                };
-                ui.label(
-                    egui::RichText::new(&out.main)
-                        .size(14.0)
-                        .strong()
-                        .color(color),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match out.kind {
-                        OutcomeKind::SingleDone => {
-                            if primary_icon_button(ui, Icon::Play, "播放视频", true) {
-                                action = Some("play");
-                            }
-                            if secondary_icon_button(ui, Icon::Folder, "打开文件夹") {
-                                action = Some("open_single");
-                            }
-                        }
-                        OutcomeKind::BatchDone => {
-                            if out.failed_count > 0 {
-                                if primary_icon_button(ui, Icon::Refresh, "仅重试失败任务", true) {
-                                    action = Some("retry_failed");
-                                }
-                            } else if primary_icon_button(ui, Icon::Play, "开始批量转换", true) {
-                                action = Some("start_batch");
-                            }
-                            if secondary_icon_button(ui, Icon::Folder, "打开文件夹") {
-                                action = Some("open_batch");
-                            }
-                        }
-                        OutcomeKind::SingleFailed => {
-                            if primary_icon_button(ui, Icon::Refresh, "重新转换", true) {
-                                action = Some("start_single");
-                            }
-                            if secondary_icon_button(ui, Icon::List, "查看详情") {
-                                action = Some("view_details");
-                            }
-                        }
-                    }
-                });
-            });
-        } else {
-            ui.horizontal(|ui| {
-                let batch_mode = self.tab == Tab::Batch;
-                let scanning = if batch_mode {
-                    self.batch_scanning
-                } else {
-                    self.single_scanning
-                };
-                if scanning {
-                    ui.spinner();
-                    let text = if batch_mode {
-                        "正在扫描子文件夹..."
-                    } else {
-                        "正在扫描序列..."
-                    };
-                    ui.label(egui::RichText::new(text).color(muted()));
-                } else if batch_mode {
-                    let selected = self.batch_items.iter().filter(|i| i.selected).count();
-                    let ready = !self.batch_items.is_empty() && selected > 0;
-                    let color = if ready { success() } else { muted() };
-                    ui.label(
-                        egui::RichText::new("已就绪")
-                            .strong()
-                            .color(color),
-                    );
-                    let summary = if self.batch_items.is_empty() {
-                        "请选择批量根目录".to_string()
-                    } else {
-                        format!(
-                            "{} 个子文件夹 · 已选 {} 个",
-                            self.batch_items.len(),
-                            selected
-                        )
-                    };
-                    ui.label(egui::RichText::new(summary).size(12.5).color(muted()));
-                } else {
-                    let ready = self
-                        .current_scan
-                        .is_some()
-                        && Path::new(self.input_folder.trim()).is_dir();
-                    let color = if ready { success() } else { muted() };
-                    ui.label(
-                        egui::RichText::new("已就绪")
-                            .strong()
-                            .color(color),
-                    );
-                    ui.label(
-                        egui::RichText::new(self.single_ready_summary())
-                            .size(12.5)
-                            .color(muted()),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if batch_mode {
-                        let selected = self.batch_items.iter().filter(|i| i.selected).count();
-                        let enabled = !self.batch_scanning
-                            && self.running.is_none()
-                            && selected > 0
-                            && Path::new(self.batch_root.trim()).is_dir();
-                        if primary_icon_button(ui, Icon::Play, "开始批量转换", enabled) {
-                            action = Some("start_batch");
-                        }
-                    } else {
-                        let enabled = !self.single_scanning
-                            && self.running.is_none()
-                            && Path::new(self.input_folder.trim()).is_dir();
-                        if primary_icon_button(ui, Icon::Play, "开始转换", enabled) {
-                            action = Some("start_single");
-                        }
-                    }
-                });
-            });
-        }
-
-        ui.add_space(4.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            let log_label = if self.log_open {
-                format!("运行日志 ({}) · 收起", self.log_entries.len())
-            } else {
-                format!("运行日志 ({}) · 展开", self.log_entries.len())
-            };
-            if ghost_button(ui, Icon::List, &log_label) {
-                self.log_open = !self.log_open;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ghost_button(ui, Icon::Download, "导出日志") {
-                    export_log = true;
-                }
-                if ghost_button(ui, Icon::Cancel, "清空日志") {
-                    clear_log = true;
-                }
-            });
-        });
-
-        if self.log_open {
-            ui.add_space(2.0);
-            egui::Frame::new()
-                .fill(log_bg())
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    let height = (ui.available_height() - 16.0).max(40.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("log_scroll")
-                        .stick_to_bottom(true)
-                        .max_height(height)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if self.log_entries.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("暂无日志")
-                                        .size(12.0)
-                                        .color(muted()),
-                                );
-                            }
-                            for entry in &self.log_entries {
-                                let color = match entry.level.as_str() {
-                                    "warn()" => warn(),
-                                    "error()" => error(),
-                                    "success()" => success(),
-                                    _ => text_color(),
-                                };
-                                let line = format!(
-                                    "[{}] [{}] {}",
-                                    entry.time, entry.level, entry.message
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(line).monospace().color(color),
-                                    )
-                                    .selectable(true),
-                                );
-                            }
-                        });
-                });
-        }
-
-        // Apply actions after UI closures end.
-        if clear_log {
-            self.log_entries.clear();
-        }
-        if export_log {
-            self.export_log();
-        }
-        if let Some(action) = action {
-            match action {
-                "start_single" => self.start_single_conversion(),
-                "start_batch" => self.start_batch_conversion(),
-                "cancel" => self.cancel_conversion(),
-                "retry_failed" => self.retry_failed_batch(),
-                "play" => {
-                    let path = if let Some(out) = &self.outcome {
-                        if !out.output_video.is_empty() {
-                            out.output_video.clone()
-                        } else {
-                            self.last_output_video.clone()
-                        }
-                    } else {
-                        self.last_output_video.clone()
-                    };
-                    if let Err(e) = Self::play_video(&path) {
-                        self.show_warn("提示", &e);
-                    }
-                }
-                "open_single" => {
-                    let target = if let Some(out) = &self.outcome {
-                        if !out.output_video.is_empty() {
-                            out.output_video.clone()
-                        } else {
-                            self.last_output_video.clone()
-                        }
-                    } else {
-                        self.last_output_video.clone()
-                    };
-                    Self::open_in_explorer(&target);
-                }
-                "open_batch" => {
-                    let target = if let Some(out) = &self.outcome {
-                        if !out.batch_output_dir.is_empty() {
-                            out.batch_output_dir.clone()
-                        } else {
-                            self.last_batch_output_dir.clone()
-                        }
-                    } else {
-                        self.last_batch_output_dir.clone()
-                    };
-                    let target = if target.is_empty() {
-                        if !self.batch_output_dir.trim().is_empty() {
-                            self.batch_output_dir.trim().to_string()
-                        } else {
-                            self.batch_root.trim().to_string()
-                        }
-                    } else {
-                        target
-                    };
-                    Self::open_in_explorer(&target);
-                }
-                "view_details" => {
-                    if let Some(out) = &self.outcome {
-                        let detail = out.detail.clone();
-                        self.show_error_dialog("转换失败详情", &detail);
-                    }
-                }
-                _ => {}
-            }
         }
     }
 }
 
+// ------------------------- eframe::App -------------------------
+
 impl eframe::App for TifToAviApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Handle folder drag & drop.
+        // Drag & drop (supports single folder, batch root, or multiple folders at once)
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -3836,14 +4218,22 @@ impl eframe::App for TifToAviApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if let Some(path) = dropped.into_iter().next() {
-            let dir = if path.is_dir() {
-                Some(path)
-            } else {
-                path.parent().map(|p| p.to_path_buf())
-            };
-            if let Some(dir) = dir {
-                self.handle_dropped_folder(dir);
+        if !dropped.is_empty() && !self.running {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for p in dropped {
+                let d = if p.is_dir() {
+                    Some(p)
+                } else {
+                    p.parent().map(|x| x.to_path_buf())
+                };
+                if let Some(d) = d {
+                    if !dirs.contains(&d) {
+                        dirs.push(d);
+                    }
+                }
+            }
+            for d in dirs {
+                self.import_folder_smart(d);
             }
         }
         self.drag_hover = !ctx.input(|i| i.raw.hovered_files.is_empty());
@@ -3852,125 +4242,152 @@ impl eframe::App for TifToAviApp {
         self.poll_worker();
         self.handle_close_request(ctx);
 
-        // Global keyboard shortcuts.
+        // Keyboard shortcuts
         if !ctx.wants_keyboard_input() {
             let cmd = ctx.input(|i| i.modifiers.command);
-            if cmd && ctx.input(|i| i.key_pressed(egui::Key::O)) && self.running.is_none() {
-                match self.tab {
-                    Tab::Single => self.browse_input_folder(),
-                    Tab::Batch => self.browse_batch_root(),
-                }
+            if cmd && ctx.input(|i| i.key_pressed(egui::Key::O)) && !self.running {
+                self.browse_add_folder();
             }
-            if cmd && ctx.input(|i| i.key_pressed(egui::Key::Enter)) && self.running.is_none() {
-                match self.tab {
-                    Tab::Single if !self.single_scanning => self.start_single_conversion(),
-                    Tab::Batch if !self.batch_scanning => self.start_batch_conversion(),
-                    _ => {}
-                }
+            if cmd && ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !self.running {
+                self.start_export(false);
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.running.is_some() {
-                self.cancel_conversion();
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.running {
+                    self.cancel_export();
+                } else if self.enlarge_preview {
+                    self.enlarge_preview = false;
+                } else if self.settings_open {
+                    self.settings_open = false;
+                }
             }
         }
 
-        // Debounced frame preview loading while dragging the slider.
-        if let Some((idx, since)) = self.pending_preview {
-            if since.elapsed() >= Duration::from_millis(110) {
+        // Debounced preview frame loading
+        if let Some((item_id, idx, since)) = self.pending_preview {
+            if since.elapsed() >= Duration::from_millis(90) {
                 self.pending_preview = None;
-                self.request_preview_frame(idx);
+                self.request_preview_frame(item_id, idx);
             } else {
-                ctx.request_repaint_after(Duration::from_millis(40));
+                ctx.request_repaint_after(Duration::from_millis(35));
             }
         }
 
-        // Arrow keys step through frames when no text field is focused.
-        if self.tab == Tab::Single
-            && self.current_scan.is_some()
-            && self.running.is_none()
-            && !self.single_scanning
+        // Arrow keys step frames
+        if self.selected_id.is_some()
+            && !self.running
             && !ctx.wants_keyboard_input()
             && ctx.memory(|m| m.focused().is_none())
         {
-            let left = ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft));
-            let right = ctx.input(|i| i.key_pressed(egui::Key::ArrowRight));
-            if left {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
                 self.step_preview_frame(-1);
             }
-            if right {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
                 self.step_preview_frame(1);
             }
         }
 
-        if self.running.is_some() {
+        if self.running || self.importing || self.items.iter().any(|i| i.scanning) {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
-        // Top toolbar
-        egui::TopBottomPanel::top("toolbar")
+        // 1. Top Unified Header Bar
+        egui::TopBottomPanel::top("header_bar")
+            .exact_height(46.0)
             .frame(
                 egui::Frame::new()
-                    .fill(panel())
-                    .inner_margin(egui::Margin::symmetric(20, 10)),
+                    .fill(surface())
+                    .stroke(egui::Stroke::new(1.0_f32, border()))
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
             )
-            .show(ctx, |ui| {
-                self.draw_toolbar(ui);
-            });
+            .show(ctx, |ui| self.draw_header_bar(ui));
 
-        // Bottom status bar + collapsible, resizable log panel.
-        let (panel_id, default_h, min_h, max_h) = match (self.log_open, self.running.is_some()) {
-            (false, false) => ("bottom_collapsed_idle", 98.0, 84.0, 180.0),
-            (false, true) => ("bottom_collapsed_running", 140.0, 120.0, 200.0),
-            (true, false) => ("bottom_open_idle", 190.0, 150.0, 420.0),
-            (true, true) => ("bottom_open_running", 224.0, 170.0, 440.0),
+        // 2. Bottom Slim Status & Action Bar (+ collapsible Log Drawer)
+        let (panel_id, default_h, min_h, max_h) = if self.log_open {
+            ("bottom_log_open", 200.0, 150.0, 420.0)
+        } else {
+            ("bottom_log_closed", 52.0, 50.0, 64.0)
         };
         egui::TopBottomPanel::bottom(panel_id)
-            .resizable(true)
+            .resizable(self.log_open)
             .default_height(default_h)
             .min_height(min_h)
             .max_height(max_h)
             .frame(
                 egui::Frame::new()
-                    .fill(panel())
-                    .inner_margin(egui::Margin::symmetric(20, 10)),
+                    .fill(surface())
+                    .stroke(egui::Stroke::new(1.0_f32, border()))
+                    .inner_margin(egui::Margin::symmetric(14, 9)),
             )
-            .show(ctx, |ui| {
-                self.draw_bottom_bar(ui);
-            });
+            .show(ctx, |ui| self.draw_bottom_bar(ui));
 
-        // Central workspace
+        // 3. Left Collapsible Queue Sidebar
+        if self.sidebar_open {
+            egui::SidePanel::left("queue_sidebar")
+                .resizable(true)
+                .default_width(232.0)
+                .min_width(196.0)
+                .max_width(320.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(surface())
+                        .stroke(egui::Stroke::new(1.0_f32, border()))
+                        .inner_margin(egui::Margin::same(10)),
+                )
+                .show(ctx, |ui| self.draw_queue_sidebar(ui));
+        }
+
+        // 4. Right Collapsible Output Inspector
+        if self.inspector_open {
+            egui::SidePanel::right("output_inspector")
+                .resizable(true)
+                .default_width(276.0)
+                .min_width(248.0)
+                .max_width(350.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(surface())
+                        .stroke(egui::Stroke::new(1.0_f32, border()))
+                        .inner_margin(egui::Margin::same(12)),
+                )
+                .show(ctx, |ui| self.draw_inspector(ui));
+        }
+
+        // 5. Center Frameless Viewport + Timeline
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(bg())
-                    .inner_margin(egui::Margin::symmetric(20, 14)),
-            )
-            .show(ctx, |ui| match self.tab {
-                Tab::Single => self.draw_single_tab(ctx, ui),
-                Tab::Batch => self.draw_batch_tab(ui),
-            });
+            .frame(egui::Frame::new().fill(canvas_bg()).inner_margin(0.0))
+            .show(ctx, |ui| self.draw_center_viewport(ui));
 
+        // Modals
         self.draw_settings_window(ctx);
         self.draw_enlarge_preview(ctx);
         self.draw_dialog(ctx);
 
-        if self.pending_preview.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(40));
-        }
-    }
-}
-
-impl TifToAviApp {
-    fn handle_close_request(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.running.is_some()
-            && !self.allow_close
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.dialog = Some(Dialog {
-                kind: DialogKind::ConfirmExit,
-                title: "确认退出".to_string(),
-                message: "当前仍有视频转换任务正在运行，确定要取消并退出吗？".to_string(),
-            });
+        // Full-window drag overlay
+        if self.drag_hover && !self.running {
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drag_hover_overlay"),
+            ));
+            let scrim = if is_dark() {
+                egui::Color32::from_rgba_unmultiplied(15, 23, 42, 185)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(239, 246, 255, 210)
+            };
+            painter.rect_filled(screen, 0.0, scrim);
+            painter.rect_stroke(
+                screen.shrink(16.0),
+                12.0,
+                egui::Stroke::new(2.5_f32, primary()),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "松开鼠标以载入 TIF 序列或批量目录",
+                egui::FontId::proportional(20.0),
+                primary(),
+            );
         }
     }
 }
@@ -3979,8 +4396,8 @@ impl TifToAviApp {
 pub fn run_gui() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1080.0, 720.0])
-            .with_min_inner_size([960.0, 640.0])
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([920.0, 600.0])
             .with_title("TIF 图像序列转 AVI 视频工具"),
         ..Default::default()
     };
