@@ -1,7 +1,6 @@
 import React, { useState } from "react";
 import {
   ArrowLeftRight,
-  ChevronRight,
   FolderOpen,
   Image as ImageIcon,
   Loader2,
@@ -210,28 +209,6 @@ export function TifViewport({
                 <Maximize2 className="w-3.5 h-3.5" />
               </IconButton>
             </div>
-          )}
-        </div>
-      )}
-
-      {/* VS Code Breadcrumbs Bar */}
-      {item && (
-        <div className="h-[24px] shrink-0 px-3 bg-[var(--editor-bg)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 text-[11.5px] text-[var(--muted)]">
-          <div className="flex items-center gap-1 min-w-0 truncate">
-            <span className="truncate">{item.folderName}</span>
-            {curFrameName && (
-              <>
-                <ChevronRight className="w-3 h-3 shrink-0 opacity-70" />
-                <span className="font-mono-num text-[var(--text-secondary)] truncate">
-                  {curFrameName}
-                </span>
-              </>
-            )}
-          </div>
-          {item.scan && (
-            <span className="font-mono-num shrink-0 whitespace-nowrap">
-              {item.scan.width} × {item.scan.height} · {item.scan.frames.length} 帧
-            </span>
           )}
         </div>
       )}

@@ -884,8 +884,3 @@ pub fn verify_video_file(
         ),
     )
 }
-
-/// Used by the self-test to create an ASCII-safe temp path.
-pub fn temp_output_path(temp_dir: &Path) -> PathBuf {
-    temp_dir.join("output.avi")
-}

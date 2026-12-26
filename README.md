@@ -1,95 +1,131 @@
-# TIF 图像序列转 AVI 视频软件（Rust 重构版）
+# TIF 图像序列转 AVI / MP4 工具
 
-将原 Python 版 `TifToAviConverter` 完整重构为 Rust 桌面程序：纯 Rust 核心转换引擎 + `egui/eframe` 桌面界面，支持单文件夹与批量子文件夹转换。
+基于 **Rust 核心转换引擎 + Tauri v2（React + TypeScript + Tailwind CSS）** 构建的桌面应用，提供 **TIF → AVI**（含可选同步导出 MP4）与 **AVI → MP4** 双工作区。
 
-## 主要功能
+## 核心功能
 
-- **单文件夹转换**
-  - 自动扫描 `.tif` / `.tiff` 文件，自动识别常见序列前缀（如 `录像_03_T`），也可切换为“全部 `.tif/.tiff` 文件（不限前缀）”或手输前缀。
-  - 按文件名中的数字索引自然排序，统计索引范围、跳号数量、分辨率与预计时长，并显示首帧缩略图。
-  - 支持自定义帧率（FPS）与编码器：`AUTO` 按 `MJPG → DIVX → IYUV → XVID` 回退。
-  - 兼容灰度、RGB、RGBA、调色板及 16 位科研 TIF（16 位按全局最大值语义归一化到 8 位），尺寸不一致时可自动缩放至首帧尺寸。
-  - 完整支持中文路径：先写入 ASCII 安全临时目录，校验成功后再原子移动到目标路径。
-  - 可选生成后校验视频帧数与分辨率。
-- **批量子文件夹转换**
-  - 扫描根目录下包含 TIF 序列的直接子文件夹，支持勾选/全选后批量输出 `<子文件夹名>_output_video.avi`。
-- **界面与便捷性**
-  - 冷灰白 + 科技蓝 + 深色预览区的现代化布局：顶部精简工具栏、左侧参数面板、右侧大预览、固定底部状态与操作栏。
-  - 支持将文件夹直接拖入窗口，自动扫描序列、识别前缀、加载预览并填写输出路径。
-  - 参数区做减法：仅默认展示文件前缀、帧率、编码与输出文件，缩放/校验收进「高级设置」。
-  - 输出文件默认显示文件名（悬停可查看完整路径），左侧参数卡片与右侧预览卡片顶部对齐。
-  - 可编辑下拉帧率与编码器；扫描与预览图、逐帧预览均在后台线程加载，带小容量纹理缓存，避免界面卡顿。
-  - 深色预览区支持逐帧浏览：滑块、「上一帧/下一帧」按钮、`←` / `→` 方向键切换，并支持放大预览窗口。
-  - 预览下方等宽展示帧数、分辨率、预计时长，并提示序列连续性/跳号信息。
-  - 统一的线性图标（目录、播放、取消、刷新、放大、日志、导出等），完整快捷键：`Ctrl/Cmd+O` 选择目录、`Ctrl/Cmd+Enter` 开始转换、`Esc` 取消、左右方向键逐帧。
-  - 支持深色模式（设置面板切换并持久化到配置文件），浅色/深色两套配色覆盖全部面板与控件。
-  - 批量模式为自适应铺满的任务队列：展示每个子文件夹的图像数量、分辨率、预计时长、跳号与转换状态，支持全选/反选/移除以及「仅重试失败任务」。
-  - 底部操作栏随状态自动切换（就绪 / 转换中 / 完成 / 失败），完成与失败默认以界面内状态呈现。
-  - 运行日志默认折叠，出错时自动展开；日志面板支持拖动调整高度，中央工作区支持纵向滚动，避免窗口较小时内容被截断；支持清空/导出日志。
-  - 转换完成后可打开输出目录或调用系统默认播放器播放视频。
-  - 自动记忆上次路径与参数：Windows 保存于 `%APPDATA%\TifToAviConverter\config.json`，其他平台保存于 `~/.tif_to_avi_converter/config.json`。
+### 1. TIF 图像序列转 AVI
+- **智能扫描与自然排序**：自动识别序列前缀（如 `录像_03_T`），支持切换「全部 `.tif/.tiff` 文件（不限前缀）」或手动指定前缀；按数字索引自然排序并统计缺帧/跳号位置。
+- **批量目录支持**：可直接打开或拖入单个序列目录或含多个序列子目录的根目录，支持勾选、移除与「仅重试失败」。
+- **广泛图像兼容**：
+  - 原生高速解码灰度、RGB、RGBA、调色板及 16 位科研 TIFF（16 位按全局最大值归一化到 8 位）。
+  - 对 `YCbCr`（含 `4:2:0` 色度抽样）等非标准色彩空间 TIFF 自动直读头尺寸，并在需要时无感回退至本地 FFmpeg 解码（Windows 静默无弹窗）。
+- **流畅预览与时间轴**：支持滚轮缩放、拖拽、双击适应/100%、全屏灯箱查看；采用**帧就绪驱动步进 + 有界预读缓存**的播放引擎，按设定 FPS 平滑播放并标注跳号区间。
+- **中文路径安全**：先写入 ASCII 安全临时目录，完成校验后再原子移动至目标路径。
+- **同步导出 MP4**：生成 AVI 后可一键联动 FFmpeg 同步输出同名 `.mp4`。
 
-## 编码后端说明
+### 2. AVI 无损转 MP4
+- 支持单个或多个 `.avi` 文件及整个目录导入，自动解析编码、分辨率、帧数、帧率、音轨与文件体积。
+- 自动评估源编码与 MP4 容器兼容性，并在输出完成后直接调用系统播放器播放或定位文件目录。
 
-| 编码器 | 实现 | 说明 |
+### 3. 内置 FFmpeg 一键自动下载
+- Windows 端原生 WinHTTP 流式下载 + `flate2` 解压，无需随安装包捆绑大型二进制文件。
+- 多镜像源自动回退（**npmmirror CDN → npmmirror → GitHub**，静态 GPL 构建 `~28.2 MB` `.gz`），提供实时进度、速率显示与随时取消。
+- 下载完成后自动校验 `MZ` PE 魔数与 `ffmpeg -version` 输出，并原子写入本地缓存目录；探测顺序为：
+  1. 用户在「设置」中指定的路径
+  2. 主程序同目录下的 `ffmpeg.exe`
+  3. 本地缓存目录
+  4. 系统 `PATH`
+
+### 4. 界面与交互
+- **VS Code Light Modern / Dark Modern 双主题**，支持在活动栏左下角与设置中一键切换并持久化。
+- **一体化无边框自定义标题栏**：包含应用 Logo、「文件 / 帮助」下拉菜单、当前转换模式标识、可拖动空白区、三栏布局切换按钮与 Windows 窗口控制按钮（支持双击最大化/还原与导出中关闭确认）。
+- 底部状态栏与可拖动高度的输出日志抽屉，出错时自动展开，支持筛选、复制与导出日志文件。
+
+## 键盘快捷方式
+
+| 快捷键 | 功能 |
+|---|---|
+| `Ctrl + O` | 打开 TIF 文件夹 / AVI 文件 |
+| `Ctrl + Enter` | 开始导出当前队列 |
+| `Ctrl + ,` | 打开偏好设置 |
+| `Space` | 播放 / 暂停帧序列预览 |
+| `← / →` | 逐帧切换预览 |
+| `Esc` | 取消导出 / 关闭弹窗 |
+
+## 编码器与 MP4 模式说明
+
+### AVI 编码器
+| 编码器 | 实现方式 | 说明 |
 |---|---|---|
-| `MJPG` | 内置纯 Rust 实现 | 无需外部依赖 |
-| `IYUV` | 内置纯 Rust 实现 | 要求宽高为偶数 |
-| `DIVX` / `XVID` | 调用系统 `ffmpeg` | 需要 `PATH` 中存在 `ffmpeg`，否则自动回退/报错 |
+| `AUTO` | 自动推荐 | 优先内置 `MJPG`，按 `MJPG → DIVX → IYUV → XVID` 回退 |
+| `MJPG` | 内置纯 Rust | 无需外部依赖，兼容性好 |
+| `IYUV` | 内置纯 Rust | 无压缩，要求图像宽高为偶数 |
+| `DIVX` / `XVID` | 调用 FFmpeg | 需已就绪的 FFmpeg |
 
-`AUTO` 默认优先使用内置 `MJPG`。
+### MP4 转换模式
+| 模式 | 编码参数 | 适用场景 |
+|---|---|---|
+| 视觉无损 · 高兼容（推荐） | `libx264` CRF 17 (`yuv420p`) | 肉眼几乎无损，PPT / 微信 / 浏览器通用 |
+| 数学无损 · 科研存档 | `libx264` CRF 0 | 像素级 100% 数学无损存档，推荐 VLC / PotPlayer |
+| 极速无损封装 | `-c copy` 零重编码 | 秒级换容器，仅推荐 H.264 / DIVX / XVID 源 |
 
-## 构建与运行
+## 开发、构建与测试
 
-### 方式一：Tauri v2 桌面界面（React + TypeScript + Tailwind CSS，推荐）
+### 环境要求
+- Rust toolchain（`cargo`）
+- Node.js + `pnpm`
+
+### 常用命令
 
 ```bash
+# 安装前端依赖
 pnpm install
-pnpm tauri dev    # 开发调试
-pnpm tauri build  # 打包安装程序与可执行文件
-```
 
-### 方式二：原版 egui 桌面界面（向后兼容保留）
+# 启动 Tauri v2 开发调试
+pnpm tauri dev
 
-```bash
-cargo run
-```
+# 仅构建并类型检查前端
+pnpm build
 
-### 运行核心单元测试
+# 打包 Tauri v2 桌面端发布版本
+pnpm tauri build
 
-```bash
+# 运行核心转换引擎单元测试
 cargo test
+
+# 运行 Tauri 端单元测试
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# 运行核心引擎端到端自检（中文路径 + 混合 TIF 格式）
+cargo run -- --self-test target/selftest_report.json
 ```
 
-### 端到端自检（中文路径 + 混合 TIF 格式）
-
-```bash
-cargo run -- --self-test report.json
-```
-
-### 核心库 / 原版发布构建
-
-```bash
-cargo build --release
-```
-
-构建产物位于 `target/release/TifToAviConverter`（Windows 下为 `TifToAviConverter.exe`）；Tauri v2 构建产物位于 `src-tauri/target/release/`。
+> 若网络访问 crates.io 受限且依赖已缓存，可为 `cargo` 命令附加 `--offline`。
 
 ## 项目结构
 
 ```text
-package.json / vite.config.ts / tsconfig.json / index.html
-frontend/       # Tauri v2 React + TypeScript + Tailwind CSS 界面
-src-tauri/      # Tauri v2 Rust 命令薄壳（IPC 二进制预览 + Channel 进度推流）
-Cargo.toml      # 核心引擎 crate（默认启用 legacy-egui feature 兼容原版界面）
-src/
-  main.rs       # 原版入口与 --self-test 自检
-  lib.rs        # 模块导出
-  config.rs     # 配置持久化（兼容旧版 config.json，新增 MP4/FFmpeg 设置）
-  converter.rs  # TIF 扫描/转换引擎、批量扫描、AVI→MP4 转换与 JPEG 预览编码
-  avi.rs        # AVI 写入器（MJPG/IYUV）、ffmpeg 探测与 AVI 完整头解析
-  ui.rs         # 原版 egui/eframe 桌面界面（可选 feature: legacy-egui）
-tests/
-  converter.rs  # 核心逻辑、AVI 解析、MP4 参数、预览编码与配置单元测试
-assets/app.ico
+├── frontend/                   # React + TypeScript + Tailwind CSS 前端
+│   ├── App.tsx                 # 主工作台状态、播放引擎、拖放与事件监听
+│   ├── api.ts                  # Tauri IPC 调用与预览 URL 缓存
+│   ├── types.ts                # 共享类型与格式化工具
+│   ├── index.css               # VS Code Light/Dark Modern 主题变量
+│   ├── assets/                 # 应用 Logo 与主页单色剪影水印
+│   └── components/             # 顶栏、活动栏、侧栏、预览区、检查器、底部栏与弹窗
+├── public/favicon.png          # Web Favicon
+├── src-tauri/                  # Tauri v2 桌面宿主
+│   ├── tauri.conf.json         # 无边框窗口与打包配置
+│   ├── capabilities/default.json
+│   ├── icons/                  # 应用多尺寸 PNG / ICO 图标
+│   └── src/
+│       ├── main.rs             # Tauri 入口
+│       ├── lib.rs              # IPC 命令与后台转换通道
+│       └── ffmpeg_download.rs  # 原生 WinHTTP + Gzip 一键下载与校验
+├── src/                        # 纯 Rust 核心库与自检 CLI
+│   ├── lib.rs                  # 模块导出
+│   ├── main.rs                 # --self-test 自检入口
+│   ├── avi.rs                  # AVI 写入/解析与 FFmpeg 路径探测
+│   ├── config.rs               # JSON 配置持久化
+│   └── converter.rs            # TIF 扫描/解码（含 FFmpeg 回退）、AVI/MP4 转换与预览编码
+└── tests/converter.rs          # 核心引擎单元测试
 ```
+
+## 本地数据路径
+
+- **配置文件**
+  - Windows：`%APPDATA%\TifToAviConverter\config.json`
+  - 其他平台：`~/.tif_to_avi_converter/config.json`
+- **内置 FFmpeg 缓存**
+  - Windows：`%LOCALAPPDATA%\TifToAviConverter\bin\ffmpeg.exe`
+  - 其他平台：`~/.tif_to_avi_converter/bin/ffmpeg`

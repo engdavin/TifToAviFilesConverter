@@ -1,6 +1,18 @@
-import { AlertTriangle, Check, Info, X } from "lucide-react";
-import type { DialogState } from "../types";
-import { IconButton } from "./Controls";
+import {
+  AlertTriangle,
+  ArrowLeftRight,
+  Check,
+  FolderOpen,
+  Info,
+  Keyboard,
+  Play,
+  PlayCircle,
+  Settings,
+  X,
+  XCircle,
+} from "lucide-react";
+import type { DialogState, ShortcutRow } from "../types";
+import { IconButton, KeyCombo } from "./Controls";
 
 interface DialogModalProps {
   dialog: DialogState | null;
@@ -8,11 +20,30 @@ interface DialogModalProps {
   onConfirmExit: () => void;
 }
 
+function renderShortcutIcon(icon: ShortcutRow["icon"]) {
+  const cls = "w-[15px] h-[15px]";
+  switch (icon) {
+    case "open":
+      return <FolderOpen className={cls} strokeWidth={1.6} />;
+    case "export":
+      return <Play className={cls} strokeWidth={1.6} />;
+    case "settings":
+      return <Settings className={cls} strokeWidth={1.6} />;
+    case "play":
+      return <PlayCircle className={cls} strokeWidth={1.6} />;
+    case "step":
+      return <ArrowLeftRight className={cls} strokeWidth={1.6} />;
+    case "close":
+      return <XCircle className={cls} strokeWidth={1.6} />;
+  }
+}
+
 export function DialogModal({ dialog, onClose, onConfirmExit }: DialogModalProps) {
   if (!dialog) return null;
 
   const isError = dialog.kind === "error";
   const isWarn = dialog.kind === "warn" || dialog.kind === "confirm_exit";
+  const isShortcuts = dialog.kind === "shortcuts";
   const iconColor = isError ? "var(--error)" : isWarn ? "var(--warn)" : "var(--primary)";
 
   return (
@@ -24,11 +55,15 @@ export function DialogModal({ dialog, onClose, onConfirmExit }: DialogModalProps
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[490px] rounded-[6px] bg-[var(--editor-bg)] border border-[var(--border-strong)] shadow-[var(--shadow-popover)] overflow-hidden animate-modal-in"
+        className={`w-full rounded-[6px] bg-[var(--editor-bg)] border border-[var(--border-strong)] shadow-[var(--shadow-popover)] overflow-hidden animate-modal-in ${
+          isShortcuts ? "max-w-[420px]" : "max-w-[490px]"
+        }`}
       >
         <div className="px-4 h-[40px] bg-[var(--workbench-bg)] border-b border-[var(--border)] flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            {isError || isWarn ? (
+            {isShortcuts ? (
+              <Keyboard className="w-4 h-4 shrink-0" style={{ color: "var(--primary)" }} />
+            ) : isError || isWarn ? (
               <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: iconColor }} />
             ) : (
               <Info className="w-4 h-4 shrink-0" style={{ color: iconColor }} />
@@ -41,9 +76,28 @@ export function DialogModal({ dialog, onClose, onConfirmExit }: DialogModalProps
         </div>
 
         <div className="px-4 py-3.5 max-h-[320px] overflow-y-auto selectable">
-          <pre className="whitespace-pre-wrap break-words font-sans text-[12.5px] text-[var(--text)] leading-relaxed m-0">
-            {dialog.message}
-          </pre>
+          {isShortcuts && dialog.shortcuts ? (
+            <div className="space-y-0.5">
+              {dialog.shortcuts.map((row) => (
+                <div
+                  key={row.label}
+                  className="w-full h-[31px] px-2 rounded-[4px] flex items-center justify-between gap-4 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text)] transition-colors"
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <span className="text-[var(--muted)] flex items-center shrink-0">
+                      {renderShortcutIcon(row.icon)}
+                    </span>
+                    <span className="truncate">{row.label}</span>
+                  </span>
+                  <KeyCombo keys={row.keys} sep={row.sep} />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <pre className="whitespace-pre-wrap break-words font-sans text-[12.5px] text-[var(--text)] leading-relaxed m-0">
+              {dialog.message}
+            </pre>
+          )}
         </div>
 
         <div className="px-4 h-[42px] border-t border-[var(--border)] bg-[var(--workbench-bg)] flex items-center justify-end gap-2">

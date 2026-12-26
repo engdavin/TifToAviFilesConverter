@@ -1,8 +1,6 @@
 use std::fs::{self, File};
 use std::path::Path;
 use tif_to_avi_converter::converter::{convert_tif_to_avi, ConversionOptions};
-#[cfg(feature = "legacy-egui")]
-use tif_to_avi_converter::ui::run_gui;
 
 fn write_rgb_tiff(path: &Path, width: u32, height: u32, value: u8) -> anyhow::Result<()> {
     let file = File::create(path)?;
@@ -39,7 +37,6 @@ fn write_gray16_tiff(path: &Path, width: u32, height: u32, value: u16) -> anyhow
 fn run_self_test(report_path: &Path) -> i32 {
     let mut report = serde_json::json!({
         "status": "error",
-        "gui_initialized": null,
         "verified": false,
     });
 
@@ -72,7 +69,6 @@ fn run_self_test(report_path: &Path) -> i32 {
         let verified = res.verified && res.added_frames == 4;
         report = serde_json::json!({
             "status": "ok",
-            "gui_initialized": null,
             "output_exists": output_exists,
             "added_frames": res.added_frames,
             "codec_used": res.codec_used,
@@ -106,16 +102,6 @@ fn main() {
         let code = run_self_test(Path::new(&args[2]));
         std::process::exit(code);
     }
-    #[cfg(feature = "legacy-egui")]
-    {
-        if let Err(err) = run_gui() {
-            eprintln!("GUI 启动失败: {err}");
-            std::process::exit(1);
-        }
-    }
-    #[cfg(not(feature = "legacy-egui"))]
-    {
-        eprintln!("当前构建未启用 legacy-egui GUI，请运行 Tauri v2 版本或使用 --self-test <report.json>");
-        std::process::exit(1);
-    }
+    eprintln!("用法：请启动 Tauri v2 桌面端（pnpm tauri dev / build），或执行端到端自检：TifToAviConverter --self-test <report.json>");
+    std::process::exit(1);
 }

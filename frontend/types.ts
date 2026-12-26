@@ -204,10 +204,18 @@ export interface OutcomeSummary {
   detail: string;
 }
 
+export interface ShortcutRow {
+  icon: "open" | "export" | "settings" | "play" | "step" | "close";
+  label: string;
+  keys: string[];
+  sep?: string;
+}
+
 export interface DialogState {
-  kind: "info" | "warn" | "error" | "confirm_exit";
+  kind: "info" | "warn" | "error" | "confirm_exit" | "shortcuts";
   title: string;
   message: string;
+  shortcuts?: ShortcutRow[];
 }
 
 export type ExportEvent =

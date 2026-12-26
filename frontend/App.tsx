@@ -135,7 +135,10 @@ export default function App() {
   const idCounterRef = useRef(1);
   const logIdRef = useRef(1);
   const previewTokenRef = useRef(0);
-  const previewCacheRef = useRef(new PreviewUrlCache(28));
+  const previewCacheRef = useRef(new PreviewUrlCache(96));
+  const inFlightPreviewRef = useRef(new Map<string, Promise<string>>());
+  const frameIndexRef = useRef(frameIndex);
+  frameIndexRef.current = frameIndex;
   const thumbUrlsRef = useRef(new Map<string, string>());
   const allowCloseRef = useRef(false);
 
@@ -277,8 +280,10 @@ export default function App() {
   // Revoke object URLs on unmount
   useEffect(() => {
     const cache = previewCacheRef.current;
+    const inFlight = inFlightPreviewRef.current;
     const thumbs = thumbUrlsRef.current;
     return () => {
+      inFlight.clear();
       cache.clear();
       for (const u of thumbs.values()) {
         URL.revokeObjectURL(u);
@@ -636,13 +641,48 @@ export default function App() {
     };
   }, [appendLog, probeFfmpeg]);
 
-  // ---------------- Frame Preview Loader (debounced binary IPC) ----------------
+  // ---------------- Frame Preview Loader (deduped cache + frame-driven playback) ----------------
 
+  const loadPreviewFrame = useCallback(
+    (itemId: string, idx: number, filepath: string): Promise<string> => {
+      const cacheKey = `${itemId}:${idx}`;
+      const cached = previewCacheRef.current.get(cacheKey);
+      if (cached) {
+        return Promise.resolve(cached);
+      }
+      const existing = inFlightPreviewRef.current.get(cacheKey);
+      if (existing) {
+        return existing;
+      }
+      const promise = api
+        .getFramePreviewBytes(filepath, 1280, 960)
+        .then((bytes) => {
+          const url = createJpegObjectUrl(bytes);
+          if (!tifItemsRef.current.some((it) => it.id === itemId)) {
+            URL.revokeObjectURL(url);
+            throw new Error("序列已关闭");
+          }
+          previewCacheRef.current.set(cacheKey, url);
+          return url;
+        })
+        .finally(() => {
+          inFlightPreviewRef.current.delete(cacheKey);
+        });
+      inFlightPreviewRef.current.set(cacheKey, promise);
+      return promise;
+    },
+    [],
+  );
+
+  // Static / manual scrubbing frame loader
   useEffect(() => {
     if (!selectedTif || !selectedTif.scan || selectedTif.scan.frames.length === 0) {
       setPreviewUrl(null);
       setPreviewLoading(false);
       setPreviewError(null);
+      return;
+    }
+    if (playing) {
       return;
     }
     const clamped = Math.min(frameIndex, selectedTif.scan.frames.length - 1);
@@ -658,13 +698,10 @@ export default function App() {
 
     const token = ++previewTokenRef.current;
     setPreviewLoading(true);
-    const delay = playing ? 0 : 45;
     const timer = window.setTimeout(async () => {
       try {
-        const bytes = await api.getFramePreviewBytes(frame.filepath, 1280, 960);
+        const url = await loadPreviewFrame(selectedTif.id, clamped, frame.filepath);
         if (previewTokenRef.current !== token) return;
-        const url = createJpegObjectUrl(bytes);
-        previewCacheRef.current.set(cacheKey, url);
         setPreviewUrl(url);
         setPreviewError(null);
       } catch (err) {
@@ -675,28 +712,93 @@ export default function App() {
           setPreviewLoading(false);
         }
       }
-    }, delay);
+    }, 35);
 
     return () => {
       window.clearTimeout(timer);
     };
-  }, [frameIndex, playing, selectedTif]);
+  }, [frameIndex, loadPreviewFrame, playing, selectedTif]);
 
-  // Playback loop driven by selected sequence FPS
+  // Frame-driven playback loop with bounded 2-frame lookahead prefetch
   useEffect(() => {
     if (!playing || running || mode !== "tif") return;
-    const total = selectedTif?.scan?.frames.length ?? 0;
-    if (total <= 1 || !selectedTif) {
+    const scan = selectedTif?.scan;
+    const total = scan?.frames.length ?? 0;
+    if (total <= 1 || !selectedTif || !scan) {
       setPlaying(false);
       return;
     }
+
+    previewTokenRef.current++;
+    setPreviewLoading(false);
+
+    const itemId = selectedTif.id;
+    const frames = scan.frames;
     const parsed = parseFps(selectedTif.fpsText);
     const fps = Math.min(60, Math.max(1, parsed.value ?? 24));
-    const timer = window.setInterval(() => {
-      setFrameIndex((prev) => (prev + 1) % total);
-    }, 1000 / fps);
-    return () => window.clearInterval(timer);
-  }, [mode, playing, running, selectedTif]);
+    const frameDurationMs = 1000 / fps;
+
+    let cancelled = false;
+    let sleepTimer: number | undefined;
+    let cur = Math.min(frameIndexRef.current, total - 1);
+
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (cancelled || ms <= 0) {
+          resolve();
+          return;
+        }
+        sleepTimer = window.setTimeout(() => {
+          sleepTimer = undefined;
+          resolve();
+        }, ms);
+      });
+
+    const prefetch = (idx: number) => {
+      const f = frames[idx];
+      if (!f) return;
+      void loadPreviewFrame(itemId, idx, f.filepath).catch(() => {});
+    };
+
+    void (async () => {
+      while (!cancelled) {
+        const startedAt = performance.now();
+        const next = (cur + 1) % total;
+        const nextPromise = loadPreviewFrame(itemId, next, frames[next].filepath);
+        prefetch((next + 1) % total);
+        if (total > 2) prefetch((next + 2) % total);
+
+        try {
+          const url = await nextPromise;
+          const remaining = frameDurationMs - (performance.now() - startedAt);
+          if (remaining > 1) {
+            await sleep(remaining);
+          }
+          if (cancelled) break;
+          cur = next;
+          frameIndexRef.current = next;
+          setFrameIndex(next);
+          setPreviewUrl(url);
+          setPreviewError(null);
+        } catch (err) {
+          if (cancelled) break;
+          cur = next;
+          frameIndexRef.current = next;
+          setFrameIndex(next);
+          setPreviewError(`第 ${next + 1} 帧预览失败: ${String(err)}`);
+          await sleep(Math.min(frameDurationMs, 120));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (sleepTimer !== undefined) {
+        window.clearTimeout(sleepTimer);
+        sleepTimer = undefined;
+      }
+    };
+  }, [loadPreviewFrame, mode, playing, running, selectedTif]);
 
   // ---------------- Native Tauri Drag & Drop + Close Guard ----------------
 
@@ -1223,10 +1325,17 @@ export default function App() {
         }}
         onShowShortcuts={() =>
           setDialog({
-            kind: "info",
+            kind: "shortcuts",
             title: "键盘快捷方式",
-            message:
-              "Ctrl+O：打开 TIF 文件夹 / AVI 文件\nCtrl+Enter：开始导出当前队列\nCtrl+,：打开偏好设置与 FFmpeg 配置\nSpace：播放 / 暂停帧序列预览\n← / →：逐帧切换预览\nEsc：取消导出或关闭弹窗",
+            message: "",
+            shortcuts: [
+              { icon: "open", label: "打开 TIF 文件夹 / AVI 文件", keys: ["Ctrl", "O"] },
+              { icon: "export", label: "开始导出当前队列", keys: ["Ctrl", "Enter"] },
+              { icon: "settings", label: "打开偏好设置", keys: ["Ctrl", ","] },
+              { icon: "play", label: "播放 / 暂停帧序列预览", keys: ["Space"] },
+              { icon: "step", label: "逐帧切换预览", keys: ["←", "→"], sep: "/" },
+              { icon: "close", label: "取消导出 / 关闭弹窗", keys: ["Esc"] },
+            ],
           })
         }
         onShowAbout={() =>
