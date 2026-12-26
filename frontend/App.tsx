@@ -1132,36 +1132,7 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [browseAviFiles, browseTifFolder, dialog, lightboxOpen, selectedTif, settingsOpen, startMp4Export, startTifExport]);
 
-  // ---------------- Derived Header / Bottom Summary ----------------
-
-  const headerStatus = useMemo(() => {
-    if (mode === "tif") {
-      if (importing) return { text: "正在扫描目录...", tone: "primary" as const };
-      if (selectedTif) {
-        const meta = selectedTif.scan
-          ? ` · ${selectedTif.scan.frames.length} 帧 · ${selectedTif.scan.width}×${selectedTif.scan.height}`
-          : "";
-        return {
-          text:
-            tifItems.length > 1
-              ? `${tifItems.length} 个序列 · ${selectedTif.folderName}${meta}`
-              : `${selectedTif.folderName}${meta}`,
-          tone: selectedTif.scan ? ("success" as const) : ("neutral" as const),
-        };
-      }
-      return { text: "未载入序列", tone: "neutral" as const };
-    }
-    if (selectedMp4) {
-      return {
-        text:
-          mp4Items.length > 1
-            ? `${mp4Items.length} 个 AVI · ${selectedMp4.fileName}`
-            : selectedMp4.fileName,
-        tone: selectedMp4.info ? ("success" as const) : ("neutral" as const),
-      };
-    }
-    return { text: "未载入 AVI", tone: "neutral" as const };
-  }, [importing, mode, mp4Items.length, selectedMp4, selectedTif, tifItems.length]);
+  // ---------------- Derived Bottom Summary ----------------
 
   const tifReadyItems = useMemo(
     () => tifItems.filter((i) => i.checked && i.scan !== null),
@@ -1210,11 +1181,6 @@ export default function App() {
       ? importing || tifItems.some((i) => i.scanning)
       : mp4Items.some((i) => i.scanning);
 
-  const errorCount = useMemo(
-    () => logs.filter((l) => l.level === "ERROR").length,
-    [logs],
-  );
-
   // ---------------- Render ----------------
 
   return (
@@ -1222,22 +1188,12 @@ export default function App() {
       <HeaderBar
         mode={mode}
         running={running}
-        importing={importing}
-        scanning={anyScanning}
-        ready={bottomSummary.ready}
-        readyCount={bottomSummary.count}
         sidebarOpen={sidebarOpen}
         logOpen={logOpen}
         inspectorOpen={inspectorOpen}
-        statusText={headerStatus.text}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleLog={() => setLogOpen((v) => !v)}
         onToggleInspector={() => setInspectorOpen((v) => !v)}
-        onAddClick={() => (mode === "tif" ? void browseTifFolder() : void browseAviFiles())}
-        onStartExport={() =>
-          mode === "tif" ? void startTifExport(false) : void startMp4Export(false)
-        }
-        onCancelExport={() => void api.cancelExport()}
         onBrowseTifFolder={() => {
           if (mode !== "tif") {
             setPlaying(false);
@@ -1265,19 +1221,10 @@ export default function App() {
           }
           void browseAviFolder();
         }}
-        onSelectMode={(next) => {
-          if (next !== mode) {
-            setPlaying(false);
-            setMode(next);
-            setSidebarOpen(true);
-            setOutcome(null);
-          }
-        }}
-        onOpenSettings={() => setSettingsOpen(true)}
         onShowShortcuts={() =>
           setDialog({
             kind: "info",
-            title: "快捷键说明",
+            title: "键盘快捷方式",
             message:
               "Ctrl+O：打开 TIF 文件夹 / AVI 文件\nCtrl+Enter：开始导出当前队列\nCtrl+,：打开偏好设置与 FFmpeg 配置\nSpace：播放 / 暂停帧序列预览\n← / →：逐帧切换预览\nEsc：取消导出或关闭弹窗",
           })
@@ -1297,8 +1244,6 @@ export default function App() {
           mode={mode}
           running={running}
           sidebarOpen={sidebarOpen}
-          logOpen={logOpen}
-          errorCount={errorCount}
           tifCount={tifItems.length}
           mp4Count={mp4Items.length}
           darkMode={config.dark_mode}
@@ -1312,7 +1257,6 @@ export default function App() {
               setOutcome(null);
             }
           }}
-          onToggleLog={() => setLogOpen((v) => !v)}
           onToggleTheme={() => persistConfig({ dark_mode: !config.dark_mode })}
           onOpenSettings={() => setSettingsOpen(true)}
         />

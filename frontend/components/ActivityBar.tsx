@@ -1,17 +1,14 @@
-import { FileVideo, Images, Moon, Settings, Sun, Terminal } from "lucide-react";
+import { FileVideo, Images, Moon, Settings, Sun } from "lucide-react";
 import type { AppMode } from "../types";
 
 interface ActivityBarProps {
   mode: AppMode;
   running: boolean;
   sidebarOpen: boolean;
-  logOpen: boolean;
-  errorCount: number;
   tifCount: number;
   mp4Count: number;
   darkMode: boolean;
   onSelectMode: (mode: AppMode) => void;
-  onToggleLog: () => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
 }
@@ -20,13 +17,10 @@ export function ActivityBar({
   mode,
   running,
   sidebarOpen,
-  logOpen,
-  errorCount,
   tifCount,
   mp4Count,
   darkMode,
   onSelectMode,
-  onToggleLog,
   onToggleTheme,
   onOpenSettings,
 }: ActivityBarProps) {
@@ -88,22 +82,6 @@ export function ActivityBar({
       </div>
 
       <div className="flex flex-col pb-1">
-        <button
-          type="button"
-          title="输出与日志面板"
-          onClick={onToggleLog}
-          className={`relative w-full h-[42px] flex items-center justify-center transition-colors cursor-pointer ${
-            logOpen
-              ? "text-[var(--primary)]"
-              : "text-[var(--muted)] hover:text-[var(--text)]"
-          }`}
-        >
-          <Terminal className="w-[19px] h-[19px]" strokeWidth={1.6} />
-          {errorCount > 0 && (
-            <span className="absolute right-2.5 top-2.5 w-2 h-2 rounded-full bg-[var(--error)]" />
-          )}
-        </button>
-
         <button
           type="button"
           title={darkMode ? "切换为 VS Code Light Modern" : "切换为 VS Code Dark Modern"}
