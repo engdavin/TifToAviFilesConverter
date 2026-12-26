@@ -235,7 +235,7 @@ export function TifViewport({
         }`}
       >
         {!item ? (
-          <EmptyCanvasState rows={emptyRows} />
+          <EmptyCanvasState rows={emptyRows} hint="支持直接拖入文件或文件夹" />
         ) : item.scanning ? (
           <div className="flex items-center gap-2.5 text-[var(--text-secondary)]">
             <Loader2 className="w-4 h-4 text-[var(--primary)] animate-spin" />
