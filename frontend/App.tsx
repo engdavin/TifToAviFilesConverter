@@ -1223,9 +1223,6 @@ export default function App() {
         mode={mode}
         running={running}
         importing={importing}
-        scanning={anyScanning}
-        ready={bottomSummary.ready}
-        readyCount={bottomSummary.count}
         sidebarOpen={sidebarOpen}
         logOpen={logOpen}
         inspectorOpen={inspectorOpen}
@@ -1234,10 +1231,6 @@ export default function App() {
         onToggleLog={() => setLogOpen((v) => !v)}
         onToggleInspector={() => setInspectorOpen((v) => !v)}
         onAddClick={() => (mode === "tif" ? void browseTifFolder() : void browseAviFiles())}
-        onStartExport={() =>
-          mode === "tif" ? void startTifExport(false) : void startMp4Export(false)
-        }
-        onCancelExport={() => void api.cancelExport()}
         onBrowseTifFolder={() => {
           if (mode !== "tif") {
             setPlaying(false);
