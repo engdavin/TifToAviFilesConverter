@@ -252,7 +252,7 @@ export interface EmptyActionRow {
   onClick?: () => void;
 }
 
-function KeyCombo({ keys, sep = "+" }: { keys: string[]; sep?: string }) {
+export function KeyCombo({ keys, sep = "+" }: { keys: string[]; sep?: string }) {
   return (
     <span className="inline-flex items-center shrink-0">
       {keys.map((k, idx) => (

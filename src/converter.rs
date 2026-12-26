@@ -1,7 +1,6 @@
 //! Core TIF image sequence to AVI video conversion engine.
 
 use crate::avi::{self, AviWriter, FfmpegEncoder, NativeCodec};
-use crate::config::AppConfig;
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbImage};
 use regex::Regex;
@@ -57,15 +56,6 @@ pub struct ScanResult {
 }
 
 impl ScanResult {
-    /// Return normalized timeline positions (0.0..=1.0) and missing frame counts
-    /// for each index gap between consecutive frames.
-    pub fn missing_gap_positions(&self) -> Vec<(f32, usize)> {
-        self.missing_gap_details()
-            .into_iter()
-            .map(|(pos, missing, _, _)| (pos, missing))
-            .collect()
-    }
-
     /// Return normalized timeline positions (0.0..=1.0), missing frame counts,
     /// previous frame index, and next frame index for each index gap.
     pub fn missing_gap_details(&self) -> Vec<(f32, usize, usize, usize)> {
@@ -99,14 +89,6 @@ impl Mp4Mode {
             Mp4Mode::VisualLossless => "visual_lossless",
             Mp4Mode::MathLossless => "math_lossless",
             Mp4Mode::RemuxCopy => "remux_copy",
-        }
-    }
-
-    pub fn from_str_lossy(raw: &str) -> Self {
-        match raw.trim().to_lowercase().as_str() {
-            "math_lossless" => Mp4Mode::MathLossless,
-            "remux_copy" => Mp4Mode::RemuxCopy,
-            _ => Mp4Mode::VisualLossless,
         }
     }
 
@@ -533,15 +515,108 @@ fn dynamic_image_to_bgr(img: DynamicImage) -> Result<BgrImage, ConvertError> {
     Ok(bgr)
 }
 
-/// Read an image via the `image` crate and return contiguous uint8 BGR.
-pub fn read_image_bgr(filepath: &Path) -> Result<BgrImage, ConvertError> {
+fn read_tiff_dimensions_direct(filepath: &Path) -> Option<(u32, u32)> {
+    let file = fs::File::open(filepath).ok()?;
+    let mut decoder = tiff::decoder::Decoder::new(BufReader::new(file)).ok()?;
+    let (w, h) = decoder.dimensions().ok()?;
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+fn new_ffmpeg_cmd(ffmpeg_bin: &Path) -> Command {
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+fn read_image_size_via_ffmpeg(filepath: &Path, custom_ffmpeg: Option<&str>) -> Option<(u32, u32)> {
+    let ffmpeg_bin = avi::resolve_ffmpeg_executable(custom_ffmpeg)?;
+    let out = new_ffmpeg_cmd(&ffmpeg_bin)
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(filepath)
+        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 26 || &out.stdout[0..2] != b"BM" {
+        return None;
+    }
+    let w_raw = i32::from_le_bytes(out.stdout[18..22].try_into().ok()?);
+    let h_raw = i32::from_le_bytes(out.stdout[22..26].try_into().ok()?);
+    if w_raw <= 0 || h_raw == 0 {
+        return None;
+    }
+    Some((w_raw as u32, h_raw.unsigned_abs()))
+}
+
+fn read_image_bgr_via_ffmpeg(
+    filepath: &Path,
+    custom_ffmpeg: Option<&str>,
+) -> Result<BgrImage, ConvertError> {
+    let (w, h) = read_tiff_dimensions_direct(filepath)
+        .or_else(|| read_image_size_via_ffmpeg(filepath, custom_ffmpeg))
+        .ok_or_else(|| ConvertError::msg("无法通过 FFmpeg 解析图像尺寸"))?;
+    let ffmpeg_bin = avi::resolve_ffmpeg_executable(custom_ffmpeg)
+        .ok_or_else(|| ConvertError::msg("未检测到可用 FFmpeg"))?;
+    let out = new_ffmpeg_cmd(&ffmpeg_bin)
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(filepath)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
+        .output()
+        .map_err(|e| ConvertError::msg(format!("FFmpeg 解码启动失败: {e}")))?;
+    if !out.status.success() {
+        return Err(ConvertError::msg("FFmpeg 解码失败"));
+    }
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| ConvertError::msg("图像尺寸溢出"))?;
+    if out.stdout.len() != expected {
+        return Err(ConvertError::msg(format!(
+            "FFmpeg 输出字节数不匹配: {} != {expected}",
+            out.stdout.len()
+        )));
+    }
+    Ok(BgrImage {
+        width: w,
+        height: h,
+        data: out.stdout,
+    })
+}
+
+/// Read an image via the `image` crate (falling back to FFmpeg for unsupported TIFF colorspaces)
+/// and return contiguous uint8 BGR.
+pub fn read_image_bgr_with_ffmpeg(
+    filepath: &Path,
+    custom_ffmpeg: Option<&str>,
+) -> Result<BgrImage, ConvertError> {
     let filename = filepath
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("<unknown>");
-    let img = image::open(filepath)
-        .map_err(|e| ConvertError::msg(format!("无法读取 {filename}: {e}")))?;
-    dynamic_image_to_bgr(img)
+    match image::open(filepath) {
+        Ok(img) => dynamic_image_to_bgr(img),
+        Err(orig_err) => {
+            if let Ok(bgr) = read_image_bgr_via_ffmpeg(filepath, custom_ffmpeg) {
+                return Ok(bgr);
+            }
+            Err(ConvertError::msg(format!("无法读取 {filename}: {orig_err}")))
+        }
+    }
+}
+
+/// Read an image via the `image` crate (with automatic FFmpeg fallback) and return contiguous uint8 BGR.
+pub fn read_image_bgr(filepath: &Path) -> Result<BgrImage, ConvertError> {
+    read_image_bgr_with_ffmpeg(filepath, None)
 }
 
 /// Read (width, height) of an image.
@@ -552,41 +627,26 @@ pub fn read_image_size(filepath: &Path) -> Result<(u32, u32), ConvertError> {
         }
         return Err(ConvertError::msg(format!("非法图像尺寸: {w}x{h}")));
     }
-    let img = image::open(filepath)
-        .map_err(|e| ConvertError::msg(format!("无法解析图像尺寸: {} ({e})", filepath.display())))?;
+    if let Some((w, h)) = read_tiff_dimensions_direct(filepath) {
+        return Ok((w, h));
+    }
+    let img = match image::open(filepath) {
+        Ok(img) => img,
+        Err(e) => {
+            if let Some((w, h)) = read_image_size_via_ffmpeg(filepath, None) {
+                return Ok((w, h));
+            }
+            return Err(ConvertError::msg(format!(
+                "无法解析图像尺寸: {} ({e})",
+                filepath.display()
+            )));
+        }
+    };
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
         return Err(ConvertError::msg(format!("非法图像尺寸: {w}x{h}")));
     }
     Ok((w, h))
-}
-
-/// Read a frame and convert it into an RGBA thumbnail suitable for GUI preview.
-/// Returns (width, height, rgba_bytes).
-pub fn read_preview_rgba(
-    filepath: &Path,
-    max_size: (u32, u32),
-) -> Result<(u32, u32, Vec<u8>), ConvertError> {
-    let bgr = read_image_bgr(filepath)?;
-    let rgb = bgr.to_rgb_image();
-    let (w, h) = (rgb.width(), rgb.height());
-    let scale = ((max_size.0 as f64 / w as f64).min(max_size.1 as f64 / h as f64)).min(1.0);
-    let img = if scale < 1.0 {
-        let nw = ((w as f64 * scale).round() as u32).max(1);
-        let nh = ((h as f64 * scale).round() as u32).max(1);
-        image::imageops::resize(&rgb, nw, nh, FilterType::Lanczos3)
-    } else {
-        rgb
-    };
-    let (iw, ih) = (img.width(), img.height());
-    let mut rgba = Vec::with_capacity((iw * ih * 4) as usize);
-    for px in img.as_raw().chunks_exact(3) {
-        rgba.push(px[0]);
-        rgba.push(px[1]);
-        rgba.push(px[2]);
-        rgba.push(255);
-    }
-    Ok((iw, ih, rgba))
 }
 
 /// Read a frame and encode it as a compact JPEG preview suitable for binary IPC transfer.
@@ -1000,7 +1060,7 @@ where
             continue;
         }
 
-        let img = match read_image_bgr(&item.filepath) {
+        let img = match read_image_bgr_with_ffmpeg(&item.filepath, Some(&options.ffmpeg_path)) {
             Ok(img) => img,
             Err(e) => {
                 skipped_frames += 1;
@@ -1622,11 +1682,6 @@ pub fn scan_batch_root(
         });
     }
     Ok(results)
-}
-
-/// Preferences saved by the GUI (kept here for API parity with the Python implementation).
-pub fn save_preferences_to(config: &AppConfig) -> bool {
-    crate::config::save_config(config, None)
 }
 
 /// Small helper for tests/UI: format duration as mm:ss or hh:mm:ss.

@@ -552,3 +552,49 @@ fn managed_ffmpeg_path_has_expected_structure() {
         "unexpected app dir name: {app_dir_name}"
     );
 }
+
+#[test]
+fn ycbcr_tiff_dimensions_and_ffmpeg_fallback_decode() {
+    let Some(ffmpeg_bin) = tif_to_avi_converter::avi::resolve_ffmpeg_executable(None) else {
+        return;
+    };
+    let temp = temp_dir();
+    let tif_path = temp.path().join("frame_0001.tif");
+    let status = std::process::Command::new(&ffmpeg_bin)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=16x16:d=1",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+            "-compression_algo",
+            "lzw",
+        ])
+        .arg(&tif_path)
+        .status()
+        .expect("spawn ffmpeg");
+    assert!(status.success(), "ffmpeg failed to synthesize yuv420p LZW TIFF");
+
+    assert_eq!(
+        tif_to_avi_converter::converter::read_image_size(&tif_path).unwrap(),
+        (16, 16)
+    );
+    let bgr = tif_to_avi_converter::converter::read_image_bgr(&tif_path).unwrap();
+    assert_eq!((bgr.width, bgr.height), (16, 16));
+    assert_eq!(bgr.data.len(), 16 * 16 * 3);
+
+    let (pw, ph, jpeg) = read_preview_jpeg(&tif_path, (16, 16), 82).unwrap();
+    assert_eq!((pw, ph), (16, 16));
+    assert!(jpeg.len() > 16);
+    assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
+
+    let scan = scan_tif_folder(temp.path(), None).unwrap();
+    assert_eq!(scan.frames.len(), 1);
+    assert_eq!((scan.width, scan.height), (16, 16));
+}

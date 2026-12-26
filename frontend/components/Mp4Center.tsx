@@ -1,7 +1,6 @@
 import {
   AlertTriangle,
   CheckCircle2,
-  ChevronRight,
   Download,
   FileVideo,
   FolderOpen,
@@ -119,25 +118,6 @@ export function Mp4Center({
               </div>
             );
           })}
-        </div>
-      )}
-
-      {/* Breadcrumbs Bar */}
-      {item && (
-        <div className="h-[24px] shrink-0 px-3 bg-[var(--editor-bg)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 text-[11.5px] text-[var(--muted)]">
-          <div className="flex items-center gap-1 min-w-0 truncate">
-            <span>AVI → MP4</span>
-            <ChevronRight className="w-3 h-3 shrink-0 opacity-70" />
-            <span className="font-mono-num text-[var(--text-secondary)] truncate">
-              {item.fileName}
-            </span>
-          </div>
-          {item.info && (
-            <span className="font-mono-num shrink-0 whitespace-nowrap">
-              {item.info.info.codec} · {item.info.info.width}×{item.info.info.height} ·{" "}
-              {formatBytes(item.info.info.file_size_bytes)}
-            </span>
-          )}
         </div>
       )}
 
