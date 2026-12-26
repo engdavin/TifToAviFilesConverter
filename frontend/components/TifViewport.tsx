@@ -13,9 +13,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import logoWatermark from "../assets/logo-watermark.png";
 import type { TifQueueItem } from "../types";
-import { IconButton } from "./Controls";
+import { EmptyCanvasState, IconButton, type EmptyActionRow } from "./Controls";
 import { TimelineDock } from "./TimelineDock";
 
 interface TifViewportProps {
@@ -34,39 +33,6 @@ interface TifViewportProps {
   onSelectIndex: (idx: number) => void;
   onTogglePlay: () => void;
   onExpand: () => void;
-}
-
-function KeyCombo({ keys, sep = "+" }: { keys: string[]; sep?: string }) {
-  return (
-    <span className="inline-flex items-center shrink-0">
-      {keys.map((k, idx) => (
-        <React.Fragment key={`${k}-${idx}`}>
-          {idx > 0 && <span className="kbd-plus">{sep}</span>}
-          <kbd className="kbd">{k}</kbd>
-        </React.Fragment>
-      ))}
-    </span>
-  );
-}
-
-/** Centered monochrome tonal silhouette watermark derived from the app logo. */
-function EmptyWatermark() {
-  return (
-    <div
-      aria-hidden="true"
-      className="w-[168px] h-[168px] select-none pointer-events-none bg-[var(--watermark)]"
-      style={{
-        WebkitMaskImage: `url(${logoWatermark})`,
-        maskImage: `url(${logoWatermark})`,
-        WebkitMaskRepeat: "no-repeat",
-        maskRepeat: "no-repeat",
-        WebkitMaskPosition: "center",
-        maskPosition: "center",
-        WebkitMaskSize: "contain",
-        maskSize: "contain",
-      }}
-    />
-  );
 }
 
 export function TifViewport({
@@ -123,13 +89,7 @@ export function TifViewport({
 
   const curFrameName = item?.scan?.frames[frameIndex]?.filename;
 
-  const emptyRows: Array<{
-    icon: React.ReactNode;
-    label: string;
-    keys: string[];
-    sep?: string;
-    onClick?: () => void;
-  }> = [
+  const emptyRows: EmptyActionRow[] = [
     {
       icon: <FolderOpen className="w-[15px] h-[15px]" strokeWidth={1.6} />,
       label: "打开 TIF 文件夹",
@@ -298,42 +258,7 @@ export function TifViewport({
         }`}
       >
         {!item ? (
-          /* Minimalist VS Code Empty Canvas (watermark + 5 shortcut rows) */
-          <div className="flex flex-col items-center justify-center -mt-4">
-            <EmptyWatermark />
-            <div className="mt-8 w-[332px] space-y-0.5">
-              {emptyRows.map((row) => {
-                const content = (
-                  <>
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      <span className="text-[var(--muted)] flex items-center shrink-0">
-                        {row.icon}
-                      </span>
-                      <span className="truncate">{row.label}</span>
-                    </span>
-                    <KeyCombo keys={row.keys} sep={row.sep} />
-                  </>
-                );
-                return row.onClick ? (
-                  <button
-                    key={row.label}
-                    type="button"
-                    onClick={row.onClick}
-                    className="w-full h-[31px] px-2 rounded-[4px] flex items-center justify-between gap-4 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text)] transition-colors cursor-pointer"
-                  >
-                    {content}
-                  </button>
-                ) : (
-                  <div
-                    key={row.label}
-                    className="w-full h-[31px] px-2 rounded-[4px] flex items-center justify-between gap-4 text-[13px] text-[var(--muted)]"
-                  >
-                    {content}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          <EmptyCanvasState rows={emptyRows} />
         ) : item.scanning ? (
           <div className="flex items-center gap-2.5 text-[var(--text-secondary)]">
             <Loader2 className="w-4 h-4 text-[var(--primary)] animate-spin" />
