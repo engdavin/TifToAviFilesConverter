@@ -8,10 +8,13 @@
 //! - Right:  Contextual output inspector (settings for selected sequence + "apply to all")
 //! - Bottom: Slim status & action bar + collapsible, filterable log drawer
 
+use crate::avi::{parse_avi, probe_ffmpeg, AviInfo};
 use crate::config::{get_config_path, load_config, save_config, AppConfig};
 use crate::converter::{
-    convert_tif_to_avi, format_duration, read_preview_rgba, scan_batch_root, scan_tif_folder,
-    suggest_output_path, ConversionOptions, ConversionResult, ConvertError, ScanResult,
+    convert_avi_to_mp4, convert_tif_to_avi, format_duration, is_codec_mp4_remux_safe,
+    is_codec_raw_uncompressed, read_preview_rgba, scan_batch_root, scan_tif_folder,
+    suggest_mp4_path, suggest_output_path, ConversionOptions, ConversionResult, ConvertError,
+    Mp4Mode, Mp4Options, Mp4Result, ScanResult,
 };
 use chrono::Local;
 use eframe::egui;
@@ -33,6 +36,24 @@ const CODEC_OPTIONS: [(&str, &str); 5] = [
     ("IYUV（无压缩）", "IYUV"),
     ("XVID（需 ffmpeg）", "XVID"),
 ];
+
+const MP4_MODE_OPTIONS: [Mp4Mode; 3] = [
+    Mp4Mode::VisualLossless,
+    Mp4Mode::MathLossless,
+    Mp4Mode::RemuxCopy,
+];
+
+const MP4_PRESET_OPTIONS: [(&str, &str); 3] = [
+    ("快速 (fast)", "fast"),
+    ("均衡 (medium)", "medium"),
+    ("高压缩 (slow)", "slow"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppMode {
+    TifToAvi,
+    AviToMp4,
+}
 
 // ------------------------- Theme Palette -------------------------
 
@@ -195,6 +216,34 @@ enum ItemStatus {
 }
 
 #[derive(Debug, Clone)]
+enum Mp4ItemStatus {
+    Idle,
+    Queued,
+    Running(f32),
+    Done(Mp4Result),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+struct Mp4QueueItem {
+    id: u64,
+    input_path: PathBuf,
+    file_name: String,
+    output_mp4: String,
+    mode: Mp4Mode,
+    preset: String,
+    faststart: bool,
+    keep_audio: bool,
+    keep_source_avi: bool,
+    checked: bool,
+    info: Option<AviInfo>,
+    scanning: bool,
+    scan_error: Option<String>,
+    status: Mp4ItemStatus,
+}
+
+#[derive(Debug, Clone)]
 struct QueueItem {
     id: u64,
     folder_path: PathBuf,
@@ -205,6 +254,10 @@ struct QueueItem {
     codec: String,
     resize_to_first: bool,
     verify_output: bool,
+    also_export_mp4: bool,
+    mp4_mode: Mp4Mode,
+    mp4_preset: String,
+    mp4_faststart: bool,
     checked: bool,
     scan: Option<ScanResult>,
     scanning: bool,
@@ -288,6 +341,13 @@ enum ScanMsg {
         index: usize,
         result: Result<(u32, u32, Vec<u8>), String>,
     },
+    AviScanned {
+        item_id: u64,
+        result: Result<AviInfo, String>,
+    },
+    FfmpegProbed {
+        result: Result<(PathBuf, String), String>,
+    },
 }
 
 enum WorkerMsg {
@@ -298,6 +358,10 @@ enum WorkerMsg {
     ItemStatus {
         item_id: u64,
         status: ItemStatus,
+    },
+    Mp4ItemStatus {
+        item_id: u64,
+        status: Mp4ItemStatus,
     },
     Progress {
         item_id: u64,
@@ -320,11 +384,16 @@ enum WorkerMsg {
 
 pub struct TifToAviApp {
     config: AppConfig,
+    mode: AppMode,
 
-    // Unified queue state
+    // Unified queue state (TIF -> AVI)
     items: Vec<QueueItem>,
     next_item_id: u64,
     selected_id: Option<u64>,
+
+    // AVI -> MP4 queue state
+    mp4_items: Vec<Mp4QueueItem>,
+    mp4_selected_id: Option<u64>,
 
     // Global defaults (shown in Inspector when queue is empty, and used for newly added items)
     default_fps_text: String,
@@ -332,6 +401,18 @@ pub struct TifToAviApp {
     default_resize: bool,
     default_verify: bool,
     batch_output_dir: String,
+
+    // MP4 & FFmpeg defaults
+    default_also_export_mp4: bool,
+    default_mp4_mode: Mp4Mode,
+    default_mp4_preset: String,
+    default_mp4_faststart: bool,
+    default_mp4_keep_audio: bool,
+    default_mp4_keep_source_avi: bool,
+    mp4_output_dir: String,
+    ffmpeg_path: String,
+    ffmpeg_status: Option<Result<String, String>>,
+    ffmpeg_probing: bool,
 
     // Layout toggles
     sidebar_open: bool,
@@ -936,14 +1017,27 @@ impl TifToAviApp {
         let (scan_tx, scan_rx) = mpsc::channel();
 
         let mut app = Self {
+            mode: AppMode::TifToAvi,
             default_fps_text: format_fps_value(config.fps),
             default_codec: config.codec.clone(),
             default_resize: config.resize_to_first,
             default_verify: config.verify_output,
             batch_output_dir: config.batch_output_dir.clone(),
+            default_also_export_mp4: config.auto_export_mp4,
+            default_mp4_mode: Mp4Mode::from_str_lossy(&config.mp4_mode),
+            default_mp4_preset: config.mp4_preset.clone(),
+            default_mp4_faststart: config.mp4_faststart,
+            default_mp4_keep_audio: config.mp4_keep_audio,
+            default_mp4_keep_source_avi: config.mp4_keep_source_avi,
+            mp4_output_dir: config.mp4_output_dir.clone(),
+            ffmpeg_path: config.ffmpeg_path.clone(),
+            ffmpeg_status: None,
+            ffmpeg_probing: false,
             items: Vec::new(),
             next_item_id: 1,
             selected_id: None,
+            mp4_items: Vec::new(),
+            mp4_selected_id: None,
             sidebar_open: false,
             inspector_open: true,
             preview_item_id: None,
@@ -978,6 +1072,7 @@ impl TifToAviApp {
             config,
         };
         app.load_initial_state();
+        app.request_ffmpeg_probe();
         app
     }
 
@@ -1076,6 +1171,10 @@ impl TifToAviApp {
             codec: self.default_codec.clone(),
             resize_to_first: self.default_resize,
             verify_output: self.default_verify,
+            also_export_mp4: self.default_also_export_mp4,
+            mp4_mode: self.default_mp4_mode,
+            mp4_preset: self.default_mp4_preset.clone(),
+            mp4_faststart: self.default_mp4_faststart,
             checked: true,
             scan: None,
             scanning: true,
@@ -1368,13 +1467,292 @@ impl TifToAviApp {
             item.codec = sel.codec.clone();
             item.resize_to_first = sel.resize_to_first;
             item.verify_output = sel.verify_output;
+            item.also_export_mp4 = sel.also_export_mp4;
+            item.mp4_mode = sel.mp4_mode;
+            item.mp4_preset = sel.mp4_preset.clone();
+            item.mp4_faststart = sel.mp4_faststart;
         }
         self.default_fps_text = sel.fps_text;
         self.default_codec = sel.codec;
         self.default_resize = sel.resize_to_first;
         self.default_verify = sel.verify_output;
+        self.default_also_export_mp4 = sel.also_export_mp4;
+        self.default_mp4_mode = sel.mp4_mode;
+        self.default_mp4_preset = sel.mp4_preset;
+        self.default_mp4_faststart = sel.mp4_faststart;
         self.outcome = None;
-        self.append_log("INFO", "已将当前序列的帧率、编码与校验设置应用到队列全部项目");
+        self.append_log("INFO", "已将当前序列的参数与 MP4 设置应用到队列全部项目");
+    }
+
+    // ------------------------- AVI -> MP4 Queue Helpers -------------------------
+
+    fn selected_mp4_item(&self) -> Option<&Mp4QueueItem> {
+        let id = self.mp4_selected_id?;
+        self.mp4_items.iter().find(|i| i.id == id)
+    }
+
+    fn selected_mp4_index(&self) -> Option<usize> {
+        let id = self.mp4_selected_id?;
+        self.mp4_items.iter().position(|i| i.id == id)
+    }
+
+    fn request_ffmpeg_probe(&mut self) {
+        self.ffmpeg_probing = true;
+        let custom = self.ffmpeg_path.trim().to_string();
+        let tx = self.scan_tx.clone();
+        thread::spawn(move || {
+            let arg = if custom.is_empty() {
+                None
+            } else {
+                Some(custom.as_str())
+            };
+            let result = probe_ffmpeg(arg);
+            let _ = tx.send(ScanMsg::FfmpegProbed { result });
+        });
+    }
+
+    fn add_or_select_avi(&mut self, path: PathBuf, explicit_out_dir: Option<&Path>) -> u64 {
+        if let Some(existing) = self.mp4_items.iter().find(|i| i.input_path == path) {
+            let id = existing.id;
+            self.mp4_selected_id = Some(id);
+            return id;
+        }
+        let id = self.next_item_id;
+        self.next_item_id += 1;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video.avi")
+            .to_string();
+        let out_dir = explicit_out_dir.or_else(|| {
+            let t = self.mp4_output_dir.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(Path::new(t))
+            }
+        });
+        let output_mp4 = suggest_mp4_path(&path, out_dir)
+            .to_string_lossy()
+            .to_string();
+        self.mp4_items.push(Mp4QueueItem {
+            id,
+            input_path: path,
+            file_name,
+            output_mp4,
+            mode: self.default_mp4_mode,
+            preset: self.default_mp4_preset.clone(),
+            faststart: self.default_mp4_faststart,
+            keep_audio: self.default_mp4_keep_audio,
+            keep_source_avi: self.default_mp4_keep_source_avi,
+            checked: true,
+            info: None,
+            scanning: true,
+            scan_error: None,
+            status: Mp4ItemStatus::Idle,
+        });
+        if self.mp4_items.len() > 1 {
+            self.sidebar_open = true;
+        }
+        if self.mp4_selected_id.is_none() || self.mp4_items.len() == 1 {
+            self.mp4_selected_id = Some(id);
+        }
+        self.outcome = None;
+        self.request_avi_scan(id);
+        id
+    }
+
+    fn request_avi_scan(&mut self, item_id: u64) {
+        let Some(item) = self.mp4_items.iter_mut().find(|i| i.id == item_id) else {
+            return;
+        };
+        item.scanning = true;
+        item.scan_error = None;
+        let path = item.input_path.clone();
+        let tx = self.scan_tx.clone();
+        thread::spawn(move || {
+            let result = parse_avi(&path);
+            let _ = tx.send(ScanMsg::AviScanned { item_id, result });
+        });
+    }
+
+    fn import_avi_files(&mut self, files: Vec<PathBuf>) {
+        if self.running || files.is_empty() {
+            return;
+        }
+        let mut first_id = None;
+        let mut added = 0usize;
+        for f in files {
+            if !f.is_file() {
+                continue;
+            }
+            let is_avi = f
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("avi"))
+                .unwrap_or(false);
+            if !is_avi {
+                continue;
+            }
+            let id = self.add_or_select_avi(f, None);
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
+            added += 1;
+        }
+        if added > 0 {
+            self.mode = AppMode::AviToMp4;
+            if let Some(id) = first_id {
+                self.mp4_selected_id = Some(id);
+            }
+            if self.mp4_items.len() > 1 {
+                self.sidebar_open = true;
+            }
+            self.append_log("INFO", &format!("已添加 {added} 个 AVI 文件到转换队列"));
+        }
+    }
+
+    fn import_avi_folder(&mut self, dir: PathBuf) {
+        if self.running || !dir.is_dir() {
+            return;
+        }
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("avi"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            self.show_dialog(
+                DialogKind::Warn,
+                "未找到 AVI 文件",
+                &format!("目录 {} 下未发现 .avi 文件。", dir.display()),
+            );
+            return;
+        }
+        self.import_avi_files(files);
+    }
+
+    fn browse_add_avi_files(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("选择一个或多个 AVI 视频文件")
+            .add_filter("AVI 视频文件", &["avi"])
+            .add_filter("所有文件", &["*"]);
+        if let Some(item) = self.selected_mp4_item() {
+            if let Some(parent) = item.input_path.parent() {
+                if parent.is_dir() {
+                    dialog = dialog.set_directory(parent);
+                }
+            }
+        }
+        if let Some(files) = dialog.pick_files() {
+            self.import_avi_files(files);
+        }
+    }
+
+    fn browse_add_avi_folder(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("选择包含 AVI 视频的文件夹");
+        if let Some(item) = self.selected_mp4_item() {
+            if let Some(parent) = item.input_path.parent() {
+                if parent.is_dir() {
+                    dialog = dialog.set_directory(parent);
+                }
+            }
+        }
+        if let Some(dir) = dialog.pick_folder() {
+            self.import_avi_folder(dir);
+        }
+    }
+
+    fn browse_mp4_output_for_selected(&mut self) {
+        let Some(idx) = self.selected_mp4_index() else {
+            return;
+        };
+        let current = self.mp4_items[idx].output_mp4.trim().to_string();
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("保存 MP4 视频文件")
+            .add_filter("MP4 视频文件", &["mp4"])
+            .add_filter("所有文件", &["*"]);
+        if let Some(parent) = Path::new(&current).parent() {
+            if parent.is_dir() {
+                dialog = dialog.set_directory(parent);
+            }
+        }
+        let initial_file = Path::new(&current)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("output.mp4")
+            .to_string();
+        dialog = dialog.set_file_name(initial_file);
+        if let Some(chosen) = dialog.save_file() {
+            self.mp4_items[idx].output_mp4 = chosen.to_string_lossy().to_string();
+            self.outcome = None;
+        }
+    }
+
+    fn browse_ffmpeg_exe(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("选择 ffmpeg 可执行文件");
+        #[cfg(windows)]
+        {
+            dialog = dialog.add_filter("可执行文件", &["exe"]);
+        }
+        if let Some(chosen) = dialog.pick_file() {
+            self.ffmpeg_path = chosen.to_string_lossy().to_string();
+            self.config.ffmpeg_path = self.ffmpeg_path.clone();
+            save_config(&self.config, None);
+            self.request_ffmpeg_probe();
+        }
+    }
+
+    fn browse_mp4_output_dir(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("选择 MP4 批量默认输出目录");
+        if !self.mp4_output_dir.trim().is_empty() && Path::new(self.mp4_output_dir.trim()).is_dir() {
+            dialog = dialog.set_directory(self.mp4_output_dir.trim());
+        }
+        if let Some(chosen) = dialog.pick_folder() {
+            self.mp4_output_dir = chosen.to_string_lossy().to_string();
+            self.config.mp4_output_dir = self.mp4_output_dir.clone();
+            save_config(&self.config, None);
+        }
+    }
+
+    fn apply_selected_mp4_settings_to_all(&mut self) {
+        let Some(sel) = self.selected_mp4_item().cloned() else {
+            return;
+        };
+        for item in &mut self.mp4_items {
+            item.mode = sel.mode;
+            item.preset = sel.preset.clone();
+            item.faststart = sel.faststart;
+            item.keep_audio = sel.keep_audio;
+            item.keep_source_avi = sel.keep_source_avi;
+        }
+        self.default_mp4_mode = sel.mode;
+        self.default_mp4_preset = sel.preset;
+        self.default_mp4_faststart = sel.faststart;
+        self.default_mp4_keep_audio = sel.keep_audio;
+        self.default_mp4_keep_source_avi = sel.keep_source_avi;
+        self.outcome = None;
+        self.append_log("INFO", "已将当前 AVI 的 MP4 转换参数应用到队列全部文件");
+    }
+
+    fn fix_mp4_selection_after_removal(&mut self) {
+        let still_exists = self
+            .mp4_selected_id
+            .map(|id| self.mp4_items.iter().any(|i| i.id == id))
+            .unwrap_or(false);
+        if !still_exists {
+            self.mp4_selected_id = self.mp4_items.first().map(|i| i.id);
+        }
     }
 
     // ------------------------- Polling -------------------------
@@ -1532,6 +1910,28 @@ impl TifToAviApp {
                         }
                     }
                 }
+                ScanMsg::AviScanned { item_id, result } => {
+                    let Some(idx) = self.mp4_items.iter().position(|i| i.id == item_id) else {
+                        continue;
+                    };
+                    self.mp4_items[idx].scanning = false;
+                    match result {
+                        Ok(info) => {
+                            self.mp4_items[idx].scan_error = None;
+                            self.mp4_items[idx].info = Some(info);
+                        }
+                        Err(err) => {
+                            self.mp4_items[idx].info = None;
+                            self.mp4_items[idx].scan_error = Some(err);
+                        }
+                    }
+                }
+                ScanMsg::FfmpegProbed { result } => {
+                    self.ffmpeg_probing = false;
+                    self.ffmpeg_status = Some(result.map(|(path, ver)| {
+                        format!("{ver}（{}）", path.display())
+                    }));
+                }
             }
         }
     }
@@ -1548,6 +1948,11 @@ impl TifToAviApp {
                 WorkerMsg::Log { level, message } => self.append_log(&level, &message),
                 WorkerMsg::ItemStatus { item_id, status } => {
                     if let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) {
+                        item.status = status;
+                    }
+                }
+                WorkerMsg::Mp4ItemStatus { item_id, status } => {
+                    if let Some(item) = self.mp4_items.iter_mut().find(|i| i.id == item_id) {
                         item.status = status;
                     }
                 }
@@ -1593,6 +1998,9 @@ impl TifToAviApp {
                     }
                     if let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) {
                         item.status = ItemStatus::Running((frac * 100.0) as f32);
+                    }
+                    if let Some(item) = self.mp4_items.iter_mut().find(|i| i.id == item_id) {
+                        item.status = Mp4ItemStatus::Running((frac * 100.0) as f32);
                     }
                 }
                 WorkerMsg::JobFinished {
@@ -1696,6 +2104,11 @@ impl TifToAviApp {
                 codec: item.effective_codec(),
                 resize_to_first: item.resize_to_first,
                 verify_output: item.verify_output,
+                also_export_mp4: item.also_export_mp4,
+                mp4_mode: item.mp4_mode,
+                mp4_preset: item.mp4_preset.clone(),
+                mp4_faststart: item.mp4_faststart,
+                ffmpeg_path: self.ffmpeg_path.clone(),
             };
             jobs.push((*id, item.folder_name.clone(), opts));
         }
@@ -1710,6 +2123,11 @@ impl TifToAviApp {
             self.config.codec = first_opts.codec.clone();
             self.config.resize_to_first = first_opts.resize_to_first;
             self.config.verify_output = first_opts.verify_output;
+            self.config.auto_export_mp4 = first_opts.also_export_mp4;
+            self.config.mp4_mode = first_opts.mp4_mode.as_str().to_string();
+            self.config.mp4_preset = first_opts.mp4_preset.clone();
+            self.config.mp4_faststart = first_opts.mp4_faststart;
+            self.config.ffmpeg_path = self.ffmpeg_path.clone();
             save_config(&self.config, None);
         }
 
@@ -1774,13 +2192,27 @@ impl TifToAviApp {
                 match convert_tif_to_avi(&options, prog_cb, log_cb, Some(cancel.clone())) {
                     Ok(res) => {
                         succeeded += 1;
-                        last_video = res.output_video.clone();
+                        last_video = res
+                            .output_mp4
+                            .clone()
+                            .unwrap_or_else(|| res.output_video.clone());
                         last_dir = Path::new(&res.output_video)
                             .parent()
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_default();
+                        let mp4_note = if let (Some(mp4_p), Some(mp4_sz)) =
+                            (&res.output_mp4, res.mp4_size_bytes)
+                        {
+                            format!(
+                                "\n  → MP4: {}（{:.2} MB）",
+                                mp4_p,
+                                mp4_sz as f64 / (1024.0 * 1024.0)
+                            )
+                        } else {
+                            String::new()
+                        };
                         summary_lines.push(format!(
-                            "✓ {name}: {} 帧（跳过 {}）· {}×{} · {} FPS · {} · {:.2} MB\n  → {}",
+                            "✓ {name}: {} 帧（跳过 {}）· {}×{} · {} FPS · {} · {:.2} MB\n  → {}{mp4_note}",
                             res.added_frames,
                             res.skipped_frames,
                             res.width,
@@ -1814,6 +2246,192 @@ impl TifToAviApp {
                         let _ = tx.send(WorkerMsg::Log {
                             level: "ERROR".to_string(),
                             message: format!("[{name}] 导出失败: {msg}"),
+                        });
+                    }
+                }
+            }
+
+            let detail = summary_lines.join("\n\n");
+            let _ = tx.send(WorkerMsg::JobFinished {
+                succeeded,
+                failed,
+                total_jobs,
+                last_video,
+                last_dir,
+                detail,
+            });
+        });
+
+        self.worker = Some(handle);
+    }
+
+    fn start_mp4_export(&mut self, retry_failed_only: bool) {
+        if self.running {
+            return;
+        }
+        let target_ids: Vec<u64> = self
+            .mp4_items
+            .iter()
+            .filter(|item| {
+                if retry_failed_only {
+                    matches!(item.status, Mp4ItemStatus::Failed(_))
+                } else {
+                    item.checked && item.input_path.is_file()
+                }
+            })
+            .map(|i| i.id)
+            .collect();
+
+        if target_ids.is_empty() {
+            self.show_dialog(
+                DialogKind::Warn,
+                "没有可转换的 AVI",
+                if retry_failed_only {
+                    "当前队列中没有失败的 MP4 转换任务。"
+                } else {
+                    "请先添加并勾选至少一个有效的 .avi 视频文件。"
+                },
+            );
+            return;
+        }
+
+        let mut jobs: Vec<(u64, String, Mp4Options)> = Vec::new();
+        for id in &target_ids {
+            let Some(pos) = self.mp4_items.iter().position(|i| i.id == *id) else {
+                continue;
+            };
+            let item = &mut self.mp4_items[pos];
+            let mut out = item.output_mp4.trim().to_string();
+            if out.is_empty() {
+                out = suggest_mp4_path(&item.input_path, None)
+                    .to_string_lossy()
+                    .to_string();
+            }
+            if !out.to_lowercase().ends_with(".mp4") {
+                out.push_str(".mp4");
+            }
+            item.output_mp4 = out.clone();
+            item.status = Mp4ItemStatus::Queued;
+            let opts = Mp4Options {
+                input_avi: item.input_path.to_string_lossy().to_string(),
+                output_mp4: out,
+                mode: item.mode,
+                preset: item.preset.clone(),
+                faststart: item.faststart,
+                keep_audio: item.keep_audio,
+                keep_source_avi: item.keep_source_avi,
+                ffmpeg_path: self.ffmpeg_path.clone(),
+            };
+            jobs.push((*id, item.file_name.clone(), opts));
+        }
+
+        if let Some((_, _, first)) = jobs.first() {
+            self.config.mp4_mode = first.mode.as_str().to_string();
+            self.config.mp4_preset = first.preset.clone();
+            self.config.mp4_faststart = first.faststart;
+            self.config.mp4_keep_audio = first.keep_audio;
+            self.config.mp4_keep_source_avi = first.keep_source_avi;
+            self.config.ffmpeg_path = self.ffmpeg_path.clone();
+            save_config(&self.config, None);
+        }
+
+        let total_jobs = jobs.len();
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.running = true;
+        self.progress = 0.0;
+        self.progress_text = format!("准备转换 {total_jobs} 个 AVI 文件...");
+        self.job_start = Some(Instant::now());
+        self.outcome = None;
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let cancel = self.cancel_flag.clone();
+
+        let handle = thread::spawn(move || {
+            let mut succeeded = 0usize;
+            let mut failed = 0usize;
+            let mut last_video = String::new();
+            let mut last_dir = String::new();
+            let mut summary_lines: Vec<String> = Vec::new();
+
+            for (pos, (item_id, name, options)) in jobs.into_iter().enumerate() {
+                let job_index = pos + 1;
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = tx.send(WorkerMsg::Mp4ItemStatus {
+                        item_id,
+                        status: Mp4ItemStatus::Cancelled,
+                    });
+                    let _ = tx.send(WorkerMsg::Cancelled("MP4 转换已被用户取消".to_string()));
+                    return;
+                }
+                let _ = tx.send(WorkerMsg::Mp4ItemStatus {
+                    item_id,
+                    status: Mp4ItemStatus::Running(0.0),
+                });
+                let _ = tx.send(WorkerMsg::Log {
+                    level: "INFO".to_string(),
+                    message: format!("=== 开始转 MP4 ({job_index}/{total_jobs}): {name} ==="),
+                });
+
+                let tx_log = tx.clone();
+                let log_cb = move |level: &str, message: &str| {
+                    let _ = tx_log.send(WorkerMsg::Log {
+                        level: level.to_string(),
+                        message: message.to_string(),
+                    });
+                };
+                let tx_prog = tx.clone();
+                let name_clone = name.clone();
+                let prog_cb = move |current: usize, total: usize, filename: &str| {
+                    let _ = tx_prog.send(WorkerMsg::Progress {
+                        item_id,
+                        job_index,
+                        total_jobs,
+                        current,
+                        total,
+                        label: format!("{name_clone} / {filename}"),
+                    });
+                };
+
+                match convert_avi_to_mp4(&options, prog_cb, log_cb, Some(cancel.clone())) {
+                    Ok(res) => {
+                        succeeded += 1;
+                        last_video = res.output_mp4.clone();
+                        last_dir = Path::new(&res.output_mp4)
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        summary_lines.push(format!(
+                            "✓ {name}: {} · {:.2} MB → {:.2} MB\n  → {}",
+                            res.mode.short_name(),
+                            res.source_size_bytes as f64 / (1024.0 * 1024.0),
+                            res.output_size_bytes as f64 / (1024.0 * 1024.0),
+                            res.output_mp4
+                        ));
+                        let _ = tx.send(WorkerMsg::Mp4ItemStatus {
+                            item_id,
+                            status: Mp4ItemStatus::Done(res),
+                        });
+                    }
+                    Err(ConvertError::Cancelled(_)) => {
+                        let _ = tx.send(WorkerMsg::Mp4ItemStatus {
+                            item_id,
+                            status: Mp4ItemStatus::Cancelled,
+                        });
+                        let _ = tx.send(WorkerMsg::Cancelled("MP4 转换已被用户取消".to_string()));
+                        return;
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        let msg = err.to_string();
+                        summary_lines.push(format!("✗ {name}: 失败 - {msg}"));
+                        let _ = tx.send(WorkerMsg::Mp4ItemStatus {
+                            item_id,
+                            status: Mp4ItemStatus::Failed(msg.clone()),
+                        });
+                        let _ = tx.send(WorkerMsg::Log {
+                            level: "ERROR".to_string(),
+                            message: format!("[{name}] MP4 转换失败: {msg}"),
                         });
                     }
                 }
@@ -1886,12 +2504,26 @@ impl TifToAviApp {
         self.default_codec = d.codec.clone();
         self.default_resize = d.resize_to_first;
         self.default_verify = d.verify_output;
+        self.default_also_export_mp4 = d.auto_export_mp4;
+        self.default_mp4_mode = Mp4Mode::from_str_lossy(&d.mp4_mode);
+        self.default_mp4_preset = d.mp4_preset.clone();
+        self.default_mp4_faststart = d.mp4_faststart;
+        self.default_mp4_keep_audio = d.mp4_keep_audio;
+        self.default_mp4_keep_source_avi = d.mp4_keep_source_avi;
         self.batch_output_dir.clear();
+        self.mp4_output_dir.clear();
         self.config.fps = d.fps;
         self.config.codec = d.codec;
         self.config.resize_to_first = d.resize_to_first;
         self.config.verify_output = d.verify_output;
+        self.config.auto_export_mp4 = d.auto_export_mp4;
+        self.config.mp4_mode = d.mp4_mode;
+        self.config.mp4_preset = d.mp4_preset;
+        self.config.mp4_faststart = d.mp4_faststart;
+        self.config.mp4_keep_audio = d.mp4_keep_audio;
+        self.config.mp4_keep_source_avi = d.mp4_keep_source_avi;
         self.config.batch_output_dir.clear();
+        self.config.mp4_output_dir.clear();
         save_config(&self.config, None);
     }
 
@@ -1986,12 +2618,17 @@ impl TifToAviApp {
 
     fn draw_header_bar(&mut self, ui: &mut egui::Ui) {
         let mut add_folder = false;
+        let mut add_avi = false;
         ui.horizontal(|ui| {
-            // Left: sidebar toggle + add directory
-            let queue_label = if self.items.is_empty() {
+            // Left: sidebar toggle + contextual add button
+            let q_count = match self.mode {
+                AppMode::TifToAvi => self.items.len(),
+                AppMode::AviToMp4 => self.mp4_items.len(),
+            };
+            let queue_label = if q_count == 0 {
                 "队列".to_string()
             } else {
-                format!("队列 ({})", self.items.len())
+                format!("队列 ({q_count})")
             };
             let sb_style = if self.sidebar_open {
                 BtnStyle::Secondary
@@ -2004,41 +2641,128 @@ impl TifToAviApp {
             {
                 self.sidebar_open = !self.sidebar_open;
             }
-            if icon_btn(
-                ui,
-                Icon::Plus,
-                "添加目录",
-                !self.running,
-                BtnStyle::Secondary,
-                0.0,
-                28.0,
-                12.5,
-            )
-            .on_hover_text("选择单个 TIF 序列文件夹，或包含多个序列子文件夹的根目录 (Ctrl/Cmd+O)")
-            .clicked()
-            {
-                add_folder = true;
+            match self.mode {
+                AppMode::TifToAvi => {
+                    if icon_btn(
+                        ui,
+                        Icon::Plus,
+                        "添加目录",
+                        !self.running,
+                        BtnStyle::Secondary,
+                        0.0,
+                        28.0,
+                        12.5,
+                    )
+                    .on_hover_text(
+                        "选择单个 TIF 序列文件夹，或包含多个序列子文件夹的根目录 (Ctrl/Cmd+O)",
+                    )
+                    .clicked()
+                    {
+                        add_folder = true;
+                    }
+                }
+                AppMode::AviToMp4 => {
+                    if icon_btn(
+                        ui,
+                        Icon::Plus,
+                        "添加 AVI",
+                        !self.running,
+                        BtnStyle::Secondary,
+                        0.0,
+                        28.0,
+                        12.5,
+                    )
+                    .on_hover_text("选择一个或多个 .avi 视频文件 (Ctrl/Cmd+O)")
+                    .clicked()
+                    {
+                        add_avi = true;
+                    }
+                }
             }
 
-            ui.add_space(12.0);
-            ui.label(
-                egui::RichText::new("TIF → AVI")
-                    .size(14.5)
-                    .strong()
-                    .color(text_color()),
-            );
+            ui.add_space(6.0);
+            // Compact 2-mode segmented switcher
+            egui::Frame::new()
+                .fill(surface_alt())
+                .stroke(egui::Stroke::new(1.0_f32, border()))
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::same(2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let tif_active = self.mode == AppMode::TifToAvi;
+                        if icon_btn(
+                            ui,
+                            Icon::None,
+                            "TIF → AVI",
+                            !self.running,
+                            if tif_active {
+                                BtnStyle::Primary
+                            } else {
+                                BtnStyle::Ghost
+                            },
+                            0.0,
+                            22.0,
+                            11.5,
+                        )
+                        .clicked()
+                            && !tif_active
+                        {
+                            self.mode = AppMode::TifToAvi;
+                            self.outcome = None;
+                        }
+                        let mp4_active = self.mode == AppMode::AviToMp4;
+                        if icon_btn(
+                            ui,
+                            Icon::None,
+                            "AVI → MP4",
+                            !self.running,
+                            if mp4_active {
+                                BtnStyle::Primary
+                            } else {
+                                BtnStyle::Ghost
+                            },
+                            0.0,
+                            22.0,
+                            11.5,
+                        )
+                        .clicked()
+                            && !mp4_active
+                        {
+                            self.mode = AppMode::AviToMp4;
+                            self.outcome = None;
+                        }
+                    });
+                });
+
+            ui.add_space(6.0);
 
             // Center status pill
-            let pill_text = if self.importing {
-                "正在扫描目录...".to_string()
-            } else if let Some(item) = self.selected_item() {
-                if self.items.len() > 1 {
-                    format!("{} 个序列 · {}", self.items.len(), item.folder_name)
-                } else {
-                    item.folder_name.clone()
+            let pill_text = match self.mode {
+                AppMode::TifToAvi => {
+                    if self.importing {
+                        "正在扫描目录...".to_string()
+                    } else if let Some(item) = self.selected_item() {
+                        if self.items.len() > 1 {
+                            format!("{} 个序列 · {}", self.items.len(), item.folder_name)
+                        } else {
+                            item.folder_name.clone()
+                        }
+                    } else {
+                        "未载入序列".to_string()
+                    }
                 }
-            } else {
-                "未载入序列".to_string()
+                AppMode::AviToMp4 => {
+                    if let Some(item) = self.selected_mp4_item() {
+                        if self.mp4_items.len() > 1 {
+                            format!("{} 个 AVI · {}", self.mp4_items.len(), item.file_name)
+                        } else {
+                            item.file_name.clone()
+                        }
+                    } else {
+                        "未载入 AVI".to_string()
+                    }
+                }
             };
             let pill_bg = surface_alt();
             egui::Frame::new()
@@ -2047,7 +2771,10 @@ impl TifToAviApp {
                 .corner_radius(egui::CornerRadius::same(10))
                 .inner_margin(egui::Margin::symmetric(8, 2))
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(pill_text).size(11.5).color(muted()));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(pill_text).size(11.5).color(muted()))
+                            .truncate(),
+                    );
                 });
 
             // Right: inspector toggle + theme + settings
@@ -2093,6 +2820,9 @@ impl TifToAviApp {
 
         if add_folder {
             self.browse_add_folder();
+        }
+        if add_avi {
+            self.browse_add_avi_files();
         }
     }
 
@@ -3072,26 +3802,91 @@ impl TifToAviApp {
                             }
                         }
 
-                        ui.add_space(4.0);
-                        if ui
-                            .checkbox(&mut self.items[idx].resize_to_first, "尺寸不一致时自动缩放")
-                            .changed()
-                        {
-                            self.default_resize = self.items[idx].resize_to_first;
-                            self.outcome = None;
+        ui.add_space(4.0);
+        if ui
+            .checkbox(&mut self.items[idx].resize_to_first, "尺寸不一致时自动缩放")
+            .changed()
+        {
+            self.default_resize = self.items[idx].resize_to_first;
+            self.outcome = None;
+        }
+        if ui
+            .checkbox(&mut self.items[idx].verify_output, "转换后校验视频完整性")
+            .changed()
+        {
+            self.default_verify = self.items[idx].verify_output;
+            self.outcome = None;
+        }
+        if ui
+            .checkbox(&mut self.items[idx].also_export_mp4, "导出后同步生成 MP4")
+            .on_hover_text("生成 AVI 后自动调用 FFmpeg 输出同目录同名 .mp4 文件（保留原 AVI）")
+            .changed()
+        {
+            self.default_also_export_mp4 = self.items[idx].also_export_mp4;
+            self.outcome = None;
+        }
+        let mut open_settings_from_insp = false;
+        if self.items[idx].also_export_mp4 {
+            ui.indent("sync_mp4_opts", |ui| {
+                field_label(ui, "MP4 模式");
+                let mut picked_mode = None;
+                egui::ComboBox::from_id_salt("insp_sync_mp4_mode")
+                    .selected_text(self.items[idx].mp4_mode.short_name())
+                    .width(ui.available_width().max(120.0))
+                    .show_ui(ui, |ui| {
+                        for m in MP4_MODE_OPTIONS {
+                            if ui
+                                .selectable_label(self.items[idx].mp4_mode == m, m.display_name())
+                                .clicked()
+                            {
+                                picked_mode = Some(m);
+                            }
                         }
-                        if ui
-                            .checkbox(&mut self.items[idx].verify_output, "转换后校验视频完整性")
-                            .changed()
-                        {
-                            self.default_verify = self.items[idx].verify_output;
-                            self.outcome = None;
-                        }
+                    });
+                if let Some(m) = picked_mode {
+                    self.items[idx].mp4_mode = m;
+                    self.default_mp4_mode = m;
+                    self.outcome = None;
+                }
+                if self.items[idx].mp4_mode == Mp4Mode::RemuxCopy
+                    && !is_codec_mp4_remux_safe(&self.items[idx].effective_codec())
+                {
+                    ui.label(
+                        egui::RichText::new(
+                            "提示：当前 AVI 编码不支持 MP4 极速封装，建议改用「视觉无损」或「数学无损」",
+                        )
+                        .size(10.5)
+                        .color(warn()),
+                    );
+                }
+                if let Some(Err(_)) = &self.ffmpeg_status {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            egui::RichText::new("AUTO 策略：MJPG → DIVX → IYUV → XVID")
-                                .size(10.5)
-                                .color(muted()),
+                            egui::RichText::new("未检测到 FFmpeg").size(10.5).color(warn()),
                         );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("去设置").size(10.5).color(primary()),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            open_settings_from_insp = true;
+                        }
+                    });
+                }
+            });
+        }
+        if open_settings_from_insp {
+            self.settings_open = true;
+        }
+        ui.label(
+            egui::RichText::new("AUTO 策略：MJPG → DIVX → IYUV → XVID")
+                .size(10.5)
+                .color(muted()),
+        );
 
                         // Section 4: Sequence metrics
                         if let Some(scan) = &self.items[idx].scan {
@@ -3178,6 +3973,29 @@ impl TifToAviApp {
                         ui.add_space(6.0);
                         ui.checkbox(&mut self.default_resize, "尺寸不一致时自动缩放");
                         ui.checkbox(&mut self.default_verify, "转换后校验视频完整性");
+                        ui.checkbox(&mut self.default_also_export_mp4, "导出后同步生成 MP4")
+                            .on_hover_text("生成 AVI 后自动调用 FFmpeg 输出同目录同名 .mp4 文件");
+                        if self.default_also_export_mp4 {
+                            ui.indent("def_sync_mp4_opts", |ui| {
+                                field_label(ui, "MP4 模式");
+                                egui::ComboBox::from_id_salt("default_sync_mp4_mode")
+                                    .selected_text(self.default_mp4_mode.short_name())
+                                    .width(ui.available_width().max(120.0))
+                                    .show_ui(ui, |ui| {
+                                        for m in MP4_MODE_OPTIONS {
+                                            if ui
+                                                .selectable_label(
+                                                    self.default_mp4_mode == m,
+                                                    m.display_name(),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.default_mp4_mode = m;
+                                            }
+                                        }
+                                    });
+                            });
+                        }
                     }
                 });
             });
@@ -3193,6 +4011,1009 @@ impl TifToAviApp {
         }
     }
 
+    // ------------------------- AVI -> MP4 Mode Panes -------------------------
+
+    fn draw_mp4_sidebar(&mut self, ui: &mut egui::Ui) {
+        let mut select_id: Option<u64> = None;
+        let mut toggle_check: Option<u64> = None;
+        let mut rescan_all = false;
+        let mut select_all = false;
+        let mut remove_checked = false;
+        let mut clear_done = false;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("AVI 队列 ({})", self.mp4_items.len()))
+                    .size(11.5)
+                    .strong()
+                    .color(muted()),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_btn(
+                    ui,
+                    Icon::Refresh,
+                    "",
+                    !self.running && !self.mp4_items.is_empty(),
+                    BtnStyle::Ghost,
+                    24.0,
+                    24.0,
+                    11.0,
+                )
+                .on_hover_text("重新解析队列中的所有 AVI 文件")
+                .clicked()
+                {
+                    rescan_all = true;
+                }
+            });
+        });
+        ui.separator();
+
+        let list_h = (ui.available_height() - 36.0).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt("mp4_sidebar_scroll")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.mp4_items.is_empty() {
+                    ui.add_space(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("暂无 AVI 文件").size(12.5).color(muted()));
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("点击「添加 AVI」或拖入视频")
+                                .size(11.0)
+                                .color(muted()),
+                        );
+                    });
+                    return;
+                }
+
+                for item in &self.mp4_items {
+                    let is_selected = self.mp4_selected_id == Some(item.id);
+                    let card_fill = if is_selected {
+                        soft_blue_bg()
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    let card_stroke = if is_selected {
+                        egui::Stroke::new(1.0_f32, primary())
+                    } else {
+                        egui::Stroke::NONE
+                    };
+
+                    let frame_resp = egui::Frame::new()
+                        .fill(card_fill)
+                        .stroke(card_stroke)
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(8, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let mut checked = item.checked;
+                                if ui
+                                    .add_enabled(
+                                        !self.running,
+                                        egui::Checkbox::without_text(&mut checked),
+                                    )
+                                    .changed()
+                                {
+                                    toggle_check = Some(item.id);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&item.file_name)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(text_color()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(item.input_path.display().to_string());
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if item.scanning {
+                                            ui.spinner();
+                                        } else {
+                                            let (b_text, b_color, b_tip) = match &item.status {
+                                                Mp4ItemStatus::Queued => {
+                                                    ("排队中".to_string(), muted(), None)
+                                                }
+                                                Mp4ItemStatus::Running(pct) => {
+                                                    (format!("{pct:.0}%"), primary(), None)
+                                                }
+                                                Mp4ItemStatus::Done(res) => (
+                                                    "已完成".to_string(),
+                                                    success(),
+                                                    Some(format!(
+                                                        "{:.2} MB → {:.2} MB\n{}",
+                                                        res.source_size_bytes as f64
+                                                            / (1024.0 * 1024.0),
+                                                        res.output_size_bytes as f64
+                                                            / (1024.0 * 1024.0),
+                                                        res.output_mp4
+                                                    )),
+                                                ),
+                                                Mp4ItemStatus::Failed(err) => (
+                                                    "失败".to_string(),
+                                                    error(),
+                                                    Some(format!("失败原因：{err}")),
+                                                ),
+                                                Mp4ItemStatus::Cancelled => {
+                                                    ("已取消".to_string(), muted(), None)
+                                                }
+                                                Mp4ItemStatus::Idle => {
+                                                    if let Some(err) = &item.scan_error {
+                                                        (
+                                                            "未知".to_string(),
+                                                            warn(),
+                                                            Some(err.clone()),
+                                                        )
+                                                    } else if let Some(info) = &item.info {
+                                                        let c = if is_codec_mp4_remux_safe(
+                                                            &info.codec,
+                                                        ) {
+                                                            success()
+                                                        } else {
+                                                            primary()
+                                                        };
+                                                        (info.codec.clone(), c, None)
+                                                    } else {
+                                                        ("待检测".to_string(), muted(), None)
+                                                    }
+                                                }
+                                            };
+                                            let br = draw_badge(ui, &b_text, b_color);
+                                            if let Some(tip) = b_tip {
+                                                br.on_hover_text(tip);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+
+                            let meta = if let Some(info) = &item.info {
+                                format!(
+                                    "{}×{} · {} 帧 · {:.1} MB",
+                                    info.width,
+                                    info.height,
+                                    info.frame_count,
+                                    info.file_size_bytes as f64 / (1024.0 * 1024.0)
+                                )
+                            } else if item.scanning {
+                                "正在读取头信息...".to_string()
+                            } else {
+                                "头信息解析失败（仍可转换）".to_string()
+                            };
+                            ui.label(
+                                egui::RichText::new(meta)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(muted()),
+                            );
+
+                            if let Mp4ItemStatus::Running(pct) = item.status {
+                                ui.add_space(2.0);
+                                let w = ui.available_width();
+                                let (bar_rect, _) =
+                                    ui.allocate_exact_size(egui::vec2(w, 3.0), egui::Sense::hover());
+                                ui.painter().rect_filled(bar_rect, 2.0, border());
+                                let fill_w = (w * (pct / 100.0).clamp(0.0, 1.0)).max(2.0);
+                                let fill_rect = egui::Rect::from_min_size(
+                                    bar_rect.min,
+                                    egui::vec2(fill_w, 3.0),
+                                );
+                                ui.painter().rect_filled(fill_rect, 2.0, primary());
+                            }
+                        });
+
+                    if frame_resp.response.interact(egui::Sense::click()).clicked() {
+                        select_id = Some(item.id);
+                    }
+                    ui.add_space(2.0);
+                }
+            });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            let can_edit = !self.running && !self.mp4_items.is_empty();
+            let all_checked = !self.mp4_items.is_empty() && self.mp4_items.iter().all(|i| i.checked);
+            if icon_btn(
+                ui,
+                Icon::None,
+                if all_checked { "取消全选" } else { "全选" },
+                can_edit,
+                BtnStyle::Ghost,
+                0.0,
+                24.0,
+                11.5,
+            )
+            .clicked()
+            {
+                select_all = true;
+            }
+            if self
+                .mp4_items
+                .iter()
+                .any(|i| matches!(i.status, Mp4ItemStatus::Done(_)))
+                && icon_btn(
+                    ui,
+                    Icon::None,
+                    "清已完成",
+                    can_edit,
+                    BtnStyle::Ghost,
+                    0.0,
+                    24.0,
+                    11.5,
+                )
+                .clicked()
+            {
+                clear_done = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let any_checked = self.mp4_items.iter().any(|i| i.checked);
+                if icon_btn(
+                    ui,
+                    Icon::Trash,
+                    "",
+                    can_edit && any_checked,
+                    BtnStyle::Ghost,
+                    24.0,
+                    24.0,
+                    11.0,
+                )
+                .on_hover_text("移除已勾选 AVI")
+                .clicked()
+                {
+                    remove_checked = true;
+                }
+            });
+        });
+
+        if let Some(id) = toggle_check {
+            if let Some(item) = self.mp4_items.iter_mut().find(|i| i.id == id) {
+                item.checked = !item.checked;
+            }
+        }
+        if let Some(id) = select_id {
+            self.mp4_selected_id = Some(id);
+        }
+        if rescan_all {
+            let ids: Vec<u64> = self.mp4_items.iter().map(|i| i.id).collect();
+            for id in ids {
+                self.request_avi_scan(id);
+            }
+        }
+        if select_all {
+            let all_checked = self.mp4_items.iter().all(|i| i.checked);
+            for item in &mut self.mp4_items {
+                item.checked = !all_checked;
+            }
+        }
+        if clear_done {
+            self.mp4_items
+                .retain(|i| !matches!(i.status, Mp4ItemStatus::Done(_)));
+            self.fix_mp4_selection_after_removal();
+        }
+        if remove_checked {
+            self.mp4_items.retain(|i| !i.checked);
+            self.outcome = None;
+            self.fix_mp4_selection_after_removal();
+        }
+    }
+
+    fn draw_mp4_center(&mut self, ui: &mut egui::Ui) {
+        let mut pick_files = false;
+        let mut pick_dir = false;
+        let mut play_path: Option<String> = None;
+        let mut open_dir_path: Option<String> = None;
+
+        let avail = ui.available_size();
+        let (vp_rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+        let painter = ui.painter_at(vp_rect);
+        painter.rect_filled(vp_rect, 0.0, canvas_bg());
+
+        if let Some(item) = self.selected_mp4_item().cloned() {
+            let card_w = (vp_rect.width() - 56.0).clamp(360.0, 620.0);
+            let card_rect = egui::Rect::from_center_size(
+                vp_rect.center(),
+                egui::vec2(card_w, (vp_rect.height() - 48.0).clamp(260.0, 460.0)),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(card_rect)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            egui::Frame::new()
+                .fill(timeline_bg())
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x2B, 0x36, 0x47)))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(22))
+                .show(&mut child, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&item.file_name)
+                                .size(16.5)
+                                .strong()
+                                .color(egui::Color32::from_rgb(0xF1, 0xF5, 0xF9)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(info) = &item.info {
+                                let c = if is_codec_mp4_remux_safe(&info.codec) {
+                                    success()
+                                } else {
+                                    egui::Color32::from_rgb(0x60, 0xA5, 0xFA)
+                                };
+                                draw_badge(ui, &info.codec, c);
+                            }
+                        });
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(item.input_path.display().to_string())
+                                .monospace()
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(0x8B, 0x98, 0xA8)),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(12.0);
+
+                    if item.scanning {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("正在解析 AVI 视频头信息...")
+                                    .color(egui::Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+                            );
+                        });
+                    } else if let Some(info) = &item.info {
+                        let dur = if info.fps > 0.0 && info.frame_count > 0 {
+                            format!("{:.2} s", info.frame_count as f64 / info.fps)
+                        } else {
+                            "--".to_string()
+                        };
+                        let fps_str = if info.fps > 0.0 {
+                            format!("{:.2} FPS", info.fps)
+                        } else {
+                            "--".to_string()
+                        };
+                        let metrics = [
+                            ("分辨率", format!("{} × {}", info.width, info.height)),
+                            ("总帧数", format!("{} 帧", info.frame_count)),
+                            ("帧率", fps_str),
+                            ("时长", dur),
+                            (
+                                "文件大小",
+                                format!("{:.2} MB", info.file_size_bytes as f64 / (1024.0 * 1024.0)),
+                            ),
+                            (
+                                "音频轨",
+                                if info.has_audio {
+                                    "含音频".to_string()
+                                } else {
+                                    "无音频".to_string()
+                                },
+                            ),
+                        ];
+                        ui.columns(2, |cols| {
+                            for (i, (k, v)) in metrics.iter().enumerate() {
+                                let col = &mut cols[i % 2];
+                                egui::Frame::new()
+                                    .fill(egui::Color32::from_rgb(0x13, 0x18, 0x20))
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        egui::Color32::from_rgb(0x25, 0x30, 0x40),
+                                    ))
+                                    .corner_radius(egui::CornerRadius::same(7))
+                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .show(col, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new(*k)
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(0x8B, 0x98, 0xA8)),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(v)
+                                                .monospace()
+                                                .size(13.0)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(0xE2, 0xE8, 0xF0)),
+                                        );
+                                    });
+                                col.add_space(6.0);
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        let (compat_msg, compat_color) = if is_codec_raw_uncompressed(&info.codec) {
+                            (
+                                "无压缩原始流，不支持零重编码封装；请选择「视觉无损」或「数学无损」模式。",
+                                warn(),
+                            )
+                        } else if is_codec_mp4_remux_safe(&info.codec) {
+                            (
+                                "该编码兼容 MP4 容器，可直接使用「极速无损封装」秒级完成。",
+                                success(),
+                            )
+                        } else {
+                            (
+                                "该编码在 MP4 容器中通用播放器兼容性较差，推荐使用「视觉无损（CRF 17）」或「数学无损（CRF 0）」。",
+                                egui::Color32::from_rgb(0x93, 0xC5, 0xFD),
+                            )
+                        };
+                        ui.label(egui::RichText::new(compat_msg).size(12.0).color(compat_color));
+                    } else if let Some(err) = &item.scan_error {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "未能解析 AVI 头信息（仍可交给 FFmpeg 尝试转换）：{err}"
+                            ))
+                            .size(12.0)
+                            .color(warn()),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(format!("输出 → {}", item.output_mp4))
+                            .monospace()
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                    );
+
+                    match &item.status {
+                        Mp4ItemStatus::Done(res) => {
+                            ui.add_space(12.0);
+                            let ratio = if res.source_size_bytes > 0 {
+                                (res.output_size_bytes as f64 / res.source_size_bytes as f64)
+                                    * 100.0
+                            } else {
+                                100.0
+                            };
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgba_unmultiplied(21, 128, 61, 35))
+                                .stroke(egui::Stroke::new(1.0_f32, success()))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(12, 9))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "转换完成 · {:.2} MB（原体积 {:.1}%）",
+                                                res.output_size_bytes as f64 / (1024.0 * 1024.0),
+                                                ratio
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(success()),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if icon_btn(
+                                                    ui,
+                                                    Icon::Folder,
+                                                    "打开目录",
+                                                    true,
+                                                    BtnStyle::DarkGhost,
+                                                    0.0,
+                                                    26.0,
+                                                    11.5,
+                                                )
+                                                .clicked()
+                                                {
+                                                    open_dir_path = Some(res.output_mp4.clone());
+                                                }
+                                                if icon_btn(
+                                                    ui,
+                                                    Icon::Play,
+                                                    "播放 MP4",
+                                                    true,
+                                                    BtnStyle::Primary,
+                                                    0.0,
+                                                    26.0,
+                                                    11.5,
+                                                )
+                                                .clicked()
+                                                {
+                                                    play_path = Some(res.output_mp4.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        }
+                        Mp4ItemStatus::Failed(err) => {
+                            ui.add_space(12.0);
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgba_unmultiplied(220, 38, 38, 32))
+                                .stroke(egui::Stroke::new(1.0_f32, error()))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(12, 9))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new(format!("转换失败：{err}"))
+                                            .size(12.0)
+                                            .color(error()),
+                                    );
+                                });
+                        }
+                        _ => {}
+                    }
+                });
+        } else {
+            // Empty Drop Zone for AVI -> MP4
+            let box_w = (vp_rect.width() - 48.0).clamp(280.0, 440.0);
+            let box_h = 240.0;
+            let drop_rect = egui::Rect::from_center_size(vp_rect.center(), egui::vec2(box_w, box_h));
+            painter.rect_stroke(
+                drop_rect,
+                12.0,
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0x33, 0x41, 0x55)),
+                egui::StrokeKind::Inside,
+            );
+            let c = drop_rect.center();
+            let icon_c = c + egui::vec2(0.0, -58.0);
+            let stroke = egui::Stroke::new(1.8_f32, egui::Color32::from_rgb(0x64, 0x74, 0x8B));
+            painter.circle_stroke(icon_c, 20.0, stroke);
+            painter.line_segment(
+                [icon_c + egui::vec2(0.0, -8.0), icon_c + egui::vec2(0.0, 8.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [icon_c + egui::vec2(-6.0, 2.0), icon_c + egui::vec2(0.0, 8.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [icon_c + egui::vec2(6.0, 2.0), icon_c + egui::vec2(0.0, 8.0)],
+                stroke,
+            );
+
+            painter.text(
+                c + egui::vec2(0.0, -14.0),
+                egui::Align2::CENTER_CENTER,
+                "拖入一个或多个 AVI 视频文件",
+                egui::FontId::proportional(15.5),
+                egui::Color32::from_rgb(0xE2, 0xE8, 0xF0),
+            );
+            painter.text(
+                c + egui::vec2(0.0, 10.0),
+                egui::Align2::CENTER_CENTER,
+                "支持拖入包含多个 .avi 的文件夹自动批量加入队列",
+                egui::FontId::proportional(12.0),
+                egui::Color32::from_rgb(0x8B, 0x98, 0xA8),
+            );
+
+            let btn_row = egui::Rect::from_center_size(
+                c + egui::vec2(0.0, 50.0),
+                egui::vec2(268.0, 34.0),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(btn_row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            child.spacing_mut().item_spacing.x = 10.0;
+            if icon_btn(
+                &mut child,
+                Icon::Plus,
+                "选择 AVI 文件",
+                true,
+                BtnStyle::Primary,
+                128.0,
+                34.0,
+                13.0,
+            )
+            .clicked()
+            {
+                pick_files = true;
+            }
+            if icon_btn(
+                &mut child,
+                Icon::Folder,
+                "选择文件夹",
+                true,
+                BtnStyle::DarkGhost,
+                128.0,
+                34.0,
+                13.0,
+            )
+            .clicked()
+            {
+                pick_dir = true;
+            }
+
+            painter.text(
+                c + egui::vec2(0.0, 90.0),
+                egui::Align2::CENTER_CENTER,
+                "支持 视觉无损 (CRF 17) / 数学无损 (CRF 0) / 极速零重编码封装",
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_rgb(0x64, 0x74, 0x8B),
+            );
+        }
+
+        if pick_files {
+            self.browse_add_avi_files();
+        }
+        if pick_dir {
+            self.browse_add_avi_folder();
+        }
+        if let Some(p) = play_path {
+            if let Err(e) = Self::play_video(&p) {
+                self.show_dialog(DialogKind::Warn, "提示", &e);
+            }
+        }
+        if let Some(p) = open_dir_path {
+            Self::open_in_explorer(&p);
+        }
+    }
+
+    fn draw_mp4_inspector(&mut self, ui: &mut egui::Ui) {
+        let mut apply_all = false;
+        let mut pick_output = false;
+        let mut open_settings = false;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("MP4 输出设置")
+                    .size(11.5)
+                    .strong()
+                    .color(muted()),
+            );
+            if self.mp4_items.len() > 1 && self.mp4_selected_id.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.running,
+                            egui::Button::new(
+                                egui::RichText::new("应用到全部")
+                                    .size(11.5)
+                                    .color(primary()),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        apply_all = true;
+                    }
+                });
+            }
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .id_salt("mp4_inspector_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!self.running, |ui| {
+                    if let Some(idx) = self.selected_mp4_index() {
+                        section_heading(ui, "转换模式");
+                        let mut chosen_mode = None;
+                        egui::ComboBox::from_id_salt("mp4_mode_pick")
+                            .selected_text(self.mp4_items[idx].mode.short_name())
+                            .width(ui.available_width().max(140.0))
+                            .show_ui(ui, |ui| {
+                                for m in MP4_MODE_OPTIONS {
+                                    if ui
+                                        .selectable_label(
+                                            self.mp4_items[idx].mode == m,
+                                            m.display_name(),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen_mode = Some(m);
+                                    }
+                                }
+                            });
+                        if let Some(m) = chosen_mode {
+                            self.mp4_items[idx].mode = m;
+                            self.default_mp4_mode = m;
+                            self.outcome = None;
+                        }
+
+                        let mode_hint = match self.mp4_items[idx].mode {
+                            Mp4Mode::VisualLossless => {
+                                "H.264 CRF 17 (yuv420p)，肉眼几乎无损，PPT/微信/网页全兼容。"
+                            }
+                            Mp4Mode::MathLossless => {
+                                "H.264 CRF 0，像素级 100% 数学无损存档；建议用 VLC/PotPlayer 播放。"
+                            }
+                            Mp4Mode::RemuxCopy => {
+                                "仅更换 MP4 容器 (-c copy)，零重编码；仅推荐 H.264/DIVX/XVID 源。"
+                            }
+                        };
+                        ui.label(egui::RichText::new(mode_hint).size(11.0).color(muted()));
+
+                        // Remux compatibility alert
+                        if self.mp4_items[idx].mode == Mp4Mode::RemuxCopy {
+                            let bad_codec = self.mp4_items[idx]
+                                .info
+                                .as_ref()
+                                .filter(|i| !is_codec_mp4_remux_safe(&i.codec))
+                                .map(|i| i.codec.clone());
+                            if let Some(codec) = bad_codec {
+                                ui.add_space(4.0);
+                                egui::Frame::new()
+                                    .fill(egui::Color32::from_rgba_unmultiplied(
+                                        217, 119, 6, 26,
+                                    ))
+                                    .stroke(egui::Stroke::new(1.0_f32, warn()))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "⚠ 当前编码 {codec} 不适合极速封装，可能无法播放。"
+                                            ))
+                                            .size(11.0)
+                                            .color(warn()),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            if icon_btn(
+                                                ui,
+                                                Icon::None,
+                                                "改用视觉无损",
+                                                true,
+                                                BtnStyle::Secondary,
+                                                0.0,
+                                                24.0,
+                                                11.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.mp4_items[idx].mode =
+                                                    Mp4Mode::VisualLossless;
+                                                self.default_mp4_mode = Mp4Mode::VisualLossless;
+                                            }
+                                            if icon_btn(
+                                                ui,
+                                                Icon::None,
+                                                "数学无损",
+                                                true,
+                                                BtnStyle::Ghost,
+                                                0.0,
+                                                24.0,
+                                                11.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.mp4_items[idx].mode =
+                                                    Mp4Mode::MathLossless;
+                                                self.default_mp4_mode = Mp4Mode::MathLossless;
+                                            }
+                                        });
+                                    });
+                            }
+                        }
+
+                        if self.mp4_items[idx].mode != Mp4Mode::RemuxCopy {
+                            ui.add_space(6.0);
+                            field_label(ui, "编码速度");
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (lbl, val) in [
+                                    ("快速", "fast"),
+                                    ("均衡", "medium"),
+                                    ("高压缩", "slow"),
+                                ] {
+                                    let active = self.mp4_items[idx].preset == val;
+                                    if icon_btn(
+                                        ui,
+                                        Icon::None,
+                                        lbl,
+                                        true,
+                                        if active {
+                                            BtnStyle::Primary
+                                        } else {
+                                            BtnStyle::Secondary
+                                        },
+                                        56.0,
+                                        26.0,
+                                        11.5,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.mp4_items[idx].preset = val.to_string();
+                                        self.default_mp4_preset = val.to_string();
+                                    }
+                                }
+                            });
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        section_heading(ui, "输出与选项");
+                        field_label(ui, "输出文件");
+                        let full_path = self.mp4_items[idx].output_mp4.trim().to_string();
+                        let mut filename = Path::new(&full_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&full_path)
+                            .to_string();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let edit_w = (ui.available_width() - 36.0).max(100.0);
+                            let resp = ui
+                                .add_sized(
+                                    [edit_w, 30.0],
+                                    egui::TextEdit::singleline(&mut filename)
+                                        .vertical_align(egui::Align::Center),
+                                )
+                                .on_hover_text(&full_path);
+                            if resp.changed() {
+                                let new_name = filename.trim();
+                                if new_name.is_empty() {
+                                    self.mp4_items[idx].output_mp4.clear();
+                                } else {
+                                    let parent = Path::new(&full_path).parent();
+                                    self.mp4_items[idx].output_mp4 = match parent {
+                                        Some(p) if !p.as_os_str().is_empty() => {
+                                            p.join(new_name).to_string_lossy().to_string()
+                                        }
+                                        _ => new_name.to_string(),
+                                    };
+                                }
+                                self.outcome = None;
+                            }
+                            if icon_btn(
+                                ui,
+                                Icon::More,
+                                "",
+                                true,
+                                BtnStyle::Secondary,
+                                30.0,
+                                30.0,
+                                11.0,
+                            )
+                            .on_hover_text("选择 MP4 保存路径")
+                            .clicked()
+                            {
+                                pick_output = true;
+                            }
+                        });
+                        if let Some(parent) = Path::new(&full_path).parent() {
+                            let ps = parent.to_string_lossy().to_string();
+                            if !ps.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("保存至：{ps}"))
+                                            .size(11.0)
+                                            .color(muted()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(ps);
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        if ui
+                            .checkbox(&mut self.mp4_items[idx].keep_source_avi, "保留原 AVI 文件")
+                            .changed()
+                        {
+                            self.default_mp4_keep_source_avi = self.mp4_items[idx].keep_source_avi;
+                        }
+                        if ui
+                            .checkbox(&mut self.mp4_items[idx].keep_audio, "保留音轨（若有）")
+                            .changed()
+                        {
+                            self.default_mp4_keep_audio = self.mp4_items[idx].keep_audio;
+                        }
+                        if ui
+                            .checkbox(&mut self.mp4_items[idx].faststart, "秒开优化 (faststart)")
+                            .changed()
+                        {
+                            self.default_mp4_faststart = self.mp4_items[idx].faststart;
+                        }
+                    } else {
+                        section_heading(ui, "默认 MP4 参数");
+                        ui.label(
+                            egui::RichText::new("添加 AVI 后自动套用以下默认设置")
+                                .size(11.5)
+                                .color(muted()),
+                        );
+                        ui.add_space(4.0);
+                        field_label(ui, "转换模式");
+                        egui::ComboBox::from_id_salt("def_mp4_mode_pick")
+                            .selected_text(self.default_mp4_mode.short_name())
+                            .width(ui.available_width().max(140.0))
+                            .show_ui(ui, |ui| {
+                                for m in MP4_MODE_OPTIONS {
+                                    if ui
+                                        .selectable_label(
+                                            self.default_mp4_mode == m,
+                                            m.display_name(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.default_mp4_mode = m;
+                                    }
+                                }
+                            });
+                        if self.default_mp4_mode != Mp4Mode::RemuxCopy {
+                            ui.add_space(4.0);
+                            field_label(ui, "编码速度");
+                            egui::ComboBox::from_id_salt("def_mp4_preset_pick")
+                                .selected_text(
+                                    MP4_PRESET_OPTIONS
+                                        .iter()
+                                        .find(|(_, v)| *v == self.default_mp4_preset)
+                                        .map(|(l, _)| *l)
+                                        .unwrap_or("均衡 (medium)"),
+                                )
+                                .width(ui.available_width().max(140.0))
+                                .show_ui(ui, |ui| {
+                                    for (l, v) in MP4_PRESET_OPTIONS {
+                                        if ui
+                                            .selectable_label(self.default_mp4_preset == v, l)
+                                            .clicked()
+                                        {
+                                            self.default_mp4_preset = v.to_string();
+                                        }
+                                    }
+                                });
+                        }
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut self.default_mp4_keep_source_avi, "保留原 AVI 文件");
+                        ui.checkbox(&mut self.default_mp4_keep_audio, "保留音轨（若有）");
+                        ui.checkbox(&mut self.default_mp4_faststart, "秒开优化 (faststart)");
+                    }
+
+                    // FFmpeg engine status footer
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    section_heading(ui, "FFmpeg 引擎");
+                    ui.horizontal(|ui| {
+                        let (dot_c, status_txt) = if self.ffmpeg_probing {
+                            (primary(), "正在检测 FFmpeg...")
+                        } else {
+                            match &self.ffmpeg_status {
+                                Some(Ok(_)) => (success(), "已就绪"),
+                                Some(Err(_)) => (warn(), "未检测到 FFmpeg"),
+                                None => (muted(), "未检测"),
+                            }
+                        };
+                        let (dr, _) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 4.0, dot_c);
+                        ui.label(egui::RichText::new(status_txt).size(11.5).color(dot_c));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("设置").size(11.5).color(primary()),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                open_settings = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+        if apply_all {
+            self.apply_selected_mp4_settings_to_all();
+        }
+        if pick_output {
+            self.browse_mp4_output_for_selected();
+        }
+        if open_settings {
+            self.settings_open = true;
+        }
+    }
+
     // ------------------------- Pane 5: Slim Status Bar + Log Drawer -------------------------
 
     fn draw_bottom_bar(&mut self, ui: &mut egui::Ui) {
@@ -3205,7 +5026,15 @@ impl TifToAviApp {
             .iter()
             .filter(|i| i.checked && i.scan.is_some())
             .collect();
-        let any_scanning = self.importing || self.items.iter().any(|i| i.scanning);
+        let mp4_ready: Vec<&Mp4QueueItem> = self
+            .mp4_items
+            .iter()
+            .filter(|i| i.checked && i.input_path.is_file())
+            .collect();
+        let any_scanning = match self.mode {
+            AppMode::TifToAvi => self.importing || self.items.iter().any(|i| i.scanning),
+            AppMode::AviToMp4 => self.mp4_items.iter().any(|i| i.scanning),
+        };
 
         ui.horizontal(|ui| {
             // Left: status dot + concise summary or progress
@@ -3256,36 +5085,82 @@ impl TifToAviApp {
                 ui.label(egui::RichText::new(text).strong().color(dot_color));
             } else if any_scanning {
                 ui.spinner();
-                ui.label(egui::RichText::new("正在扫描图像序列...").size(12.5).color(muted()));
-            } else {
-                let ready = !checked_ready.is_empty();
-                let dot_color = if ready { success() } else { muted() };
-                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
-                let summary = if ready {
-                    let total_frames: usize = checked_ready.iter().map(|i| i.frame_count()).sum();
-                    if checked_ready.len() == 1 {
-                        let it = checked_ready[0];
-                        let dur = parse_fps(&it.fps_text)
-                            .map(|f| format!("{:.1}s", it.frame_count() as f64 / f))
-                            .unwrap_or_else(|_| "--".to_string());
-                        format!(
-                            "已就绪 · {} 帧 · 预计 {} · {} FPS · {}",
-                            total_frames,
-                            dur,
-                            it.fps_text.trim(),
-                            it.effective_codec()
-                        )
-                    } else {
-                        format!(
-                            "已就绪 · 已勾选 {} 个序列 · 共 {} 帧",
-                            checked_ready.len(),
-                            total_frames
-                        )
-                    }
-                } else {
-                    "等待添加 TIF 图像序列".to_string()
+                let txt = match self.mode {
+                    AppMode::TifToAvi => "正在扫描图像序列...",
+                    AppMode::AviToMp4 => "正在解析 AVI 视频...",
                 };
+                ui.label(egui::RichText::new(txt).size(12.5).color(muted()));
+            } else {
+                let (ready, summary) = match self.mode {
+                    AppMode::TifToAvi => {
+                        let ready = !checked_ready.is_empty();
+                        let s = if ready {
+                            let total_frames: usize =
+                                checked_ready.iter().map(|i| i.frame_count()).sum();
+                            if checked_ready.len() == 1 {
+                                let it = checked_ready[0];
+                                let dur = parse_fps(&it.fps_text)
+                                    .map(|f| format!("{:.1}s", it.frame_count() as f64 / f))
+                                    .unwrap_or_else(|_| "--".to_string());
+                                let mp4_tag = if it.also_export_mp4 {
+                                    " · +MP4"
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                    "已就绪 · {} 帧 · 预计 {} · {} FPS · {}{mp4_tag}",
+                                    total_frames,
+                                    dur,
+                                    it.fps_text.trim(),
+                                    it.effective_codec()
+                                )
+                            } else {
+                                format!(
+                                    "已就绪 · 已勾选 {} 个序列 · 共 {} 帧",
+                                    checked_ready.len(),
+                                    total_frames
+                                )
+                            }
+                        } else {
+                            "等待添加 TIF 图像序列".to_string()
+                        };
+                        (ready, s)
+                    }
+                    AppMode::AviToMp4 => {
+                        let ready = !mp4_ready.is_empty();
+                        let s = if ready {
+                            let total_bytes: u64 = mp4_ready
+                                .iter()
+                                .map(|i| {
+                                    i.info
+                                        .as_ref()
+                                        .map(|x| x.file_size_bytes)
+                                        .unwrap_or(0)
+                                })
+                                .sum();
+                            if mp4_ready.len() == 1 {
+                                format!(
+                                    "已就绪 · 1 个 AVI · {} · {:.1} MB",
+                                    mp4_ready[0].mode.short_name(),
+                                    total_bytes as f64 / (1024.0 * 1024.0)
+                                )
+                            } else {
+                                format!(
+                                    "已就绪 · 已勾选 {} 个 AVI · 共 {:.1} MB",
+                                    mp4_ready.len(),
+                                    total_bytes as f64 / (1024.0 * 1024.0)
+                                )
+                            }
+                        } else {
+                            "等待添加 AVI 视频文件".to_string()
+                        };
+                        (ready, s)
+                    }
+                };
+                let dot_color = if ready { success() } else { muted() };
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
                 ui.label(egui::RichText::new(summary).size(12.5).color(muted()));
             }
 
@@ -3363,12 +5238,24 @@ impl TifToAviApp {
                         action = Some("details");
                     }
                 } else {
-                    let cta_label = if checked_ready.len() > 1 {
-                        format!("全部导出 ({})", checked_ready.len())
-                    } else {
-                        "开始导出".to_string()
+                    let (cta_label, enabled) = match self.mode {
+                        AppMode::TifToAvi => {
+                            let lbl = if checked_ready.len() > 1 {
+                                format!("全部导出 ({})", checked_ready.len())
+                            } else {
+                                "开始导出".to_string()
+                            };
+                            (lbl, !any_scanning && !checked_ready.is_empty())
+                        }
+                        AppMode::AviToMp4 => {
+                            let lbl = if mp4_ready.len() > 1 {
+                                format!("全部转 MP4 ({})", mp4_ready.len())
+                            } else {
+                                "开始转 MP4".to_string()
+                            };
+                            (lbl, !any_scanning && !mp4_ready.is_empty())
+                        }
                     };
-                    let enabled = !any_scanning && !checked_ready.is_empty();
                     if icon_btn(
                         ui,
                         Icon::Play,
@@ -3510,8 +5397,14 @@ impl TifToAviApp {
         }
         if let Some(act) = action {
             match act {
-                "export" => self.start_export(false),
-                "retry_failed" => self.start_export(true),
+                "export" => match self.mode {
+                    AppMode::TifToAvi => self.start_export(false),
+                    AppMode::AviToMp4 => self.start_mp4_export(false),
+                },
+                "retry_failed" => match self.mode {
+                    AppMode::TifToAvi => self.start_export(true),
+                    AppMode::AviToMp4 => self.start_mp4_export(true),
+                },
                 "cancel" => self.cancel_export(),
                 "play" => {
                     if let Some(out) = &self.outcome {
@@ -3674,6 +5567,13 @@ impl TifToAviApp {
         let mut reset = false;
         let mut pick_batch_out = false;
         let mut clear_batch_out = false;
+        let mut pick_mp4_out = false;
+        let mut clear_mp4_out = false;
+        let mut mp4_out_changed = false;
+        let mut pick_ffmpeg = false;
+        let mut clear_ffmpeg = false;
+        let mut probe_ffmpeg_now = false;
+        let mut ffmpeg_changed = false;
         let mut open_config_dir = false;
         let mut dark = self.config.dark_mode;
         let mut dark_changed = false;
@@ -3816,6 +5716,11 @@ impl TifToAviApp {
                     .inner_margin(egui::Margin::symmetric(18, 14))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_body_scroll")
+                            .max_height(430.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
 
                         // Group 1: General
                         section_heading(ui, "通用");
@@ -3963,6 +5868,184 @@ impl TifToAviApp {
 
                         ui.add_space(12.0);
 
+                        // Group 1.5: FFmpeg Engine & MP4 Output Dir
+                        section_heading(ui, "FFmpeg 引擎（MP4 转换与 DIVX/XVID）");
+                        ui.add_space(4.0);
+                        group_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("ffmpeg 可执行文件路径")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(text_color()),
+                            );
+                            ui.label(
+                                egui::RichText::new("留空则自动查找程序同目录或系统 PATH 中的 ffmpeg")
+                                    .size(11.0)
+                                    .color(muted()),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let has_ff = !self.ffmpeg_path.trim().is_empty();
+                                let extra_w = if has_ff { 164.0 } else { 132.0 };
+                                let w = (ui.available_width() - extra_w).max(120.0);
+                                let resp = ui.add_sized(
+                                    [w, 30.0],
+                                    egui::TextEdit::singleline(&mut self.ffmpeg_path)
+                                        .hint_text(
+                                            egui::RichText::new("自动检测 (PATH / 程序目录)")
+                                                .color(muted()),
+                                        )
+                                        .vertical_align(egui::Align::Center),
+                                );
+                                if resp.changed() {
+                                    ffmpeg_changed = true;
+                                }
+                                if has_ff
+                                    && icon_btn(
+                                        ui,
+                                        Icon::Cancel,
+                                        "",
+                                        true,
+                                        BtnStyle::Secondary,
+                                        28.0,
+                                        30.0,
+                                        11.0,
+                                    )
+                                    .on_hover_text("清空自定义路径")
+                                    .clicked()
+                                {
+                                    clear_ffmpeg = true;
+                                }
+                                if icon_btn(
+                                    ui,
+                                    Icon::Folder,
+                                    "选择",
+                                    true,
+                                    BtnStyle::Secondary,
+                                    60.0,
+                                    30.0,
+                                    12.0,
+                                )
+                                .clicked()
+                                {
+                                    pick_ffmpeg = true;
+                                }
+                                if icon_btn(
+                                    ui,
+                                    Icon::Refresh,
+                                    "检测",
+                                    !self.ffmpeg_probing,
+                                    BtnStyle::Secondary,
+                                    58.0,
+                                    30.0,
+                                    12.0,
+                                )
+                                .clicked()
+                                {
+                                    probe_ffmpeg_now = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            if self.ffmpeg_probing {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new("正在检测 FFmpeg...")
+                                            .size(11.5)
+                                            .color(muted()),
+                                    );
+                                });
+                            } else if let Some(st) = &self.ffmpeg_status {
+                                match st {
+                                    Ok(ver) => {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("✓ {ver}"))
+                                                    .size(11.0)
+                                                    .color(success()),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(ver);
+                                    }
+                                    Err(err) => {
+                                        ui.label(
+                                            egui::RichText::new(format!("⚠ {err}"))
+                                                .size(11.0)
+                                                .color(warn()),
+                                        );
+                                    }
+                                }
+                            }
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            ui.label(
+                                egui::RichText::new("MP4 批量默认输出目录")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(text_color()),
+                            );
+                            ui.label(
+                                egui::RichText::new("留空则默认输出到源 AVI 同目录")
+                                    .size(11.0)
+                                    .color(muted()),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let has_dir = !self.mp4_output_dir.trim().is_empty();
+                                let extra_w = if has_dir { 108.0 } else { 76.0 };
+                                let w = (ui.available_width() - extra_w).max(140.0);
+                                let resp = ui.add_sized(
+                                    [w, 30.0],
+                                    egui::TextEdit::singleline(&mut self.mp4_output_dir)
+                                        .hint_text(
+                                            egui::RichText::new("留空则与源 AVI 同目录")
+                                                .color(muted()),
+                                        )
+                                        .vertical_align(egui::Align::Center),
+                                );
+                                if resp.changed() {
+                                    mp4_out_changed = true;
+                                }
+                                if has_dir
+                                    && icon_btn(
+                                        ui,
+                                        Icon::Cancel,
+                                        "",
+                                        true,
+                                        BtnStyle::Secondary,
+                                        28.0,
+                                        30.0,
+                                        11.0,
+                                    )
+                                    .on_hover_text("清空自定义目录")
+                                    .clicked()
+                                {
+                                    clear_mp4_out = true;
+                                }
+                                if icon_btn(
+                                    ui,
+                                    Icon::Folder,
+                                    "选择",
+                                    true,
+                                    BtnStyle::Secondary,
+                                    66.0,
+                                    30.0,
+                                    12.0,
+                                )
+                                .clicked()
+                                {
+                                    pick_mp4_out = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
                         // Group 2: Shortcuts (2x2 Keycap Grid)
                         section_heading(ui, "快捷键");
                         ui.add_space(4.0);
@@ -4063,6 +6146,7 @@ impl TifToAviApp {
                                 }
                             });
                         });
+                        });
                     });
 
                 // Footer strip
@@ -4131,6 +6215,36 @@ impl TifToAviApp {
         }
         if pick_batch_out {
             self.browse_batch_output_dir();
+        }
+        if mp4_out_changed {
+            self.config.mp4_output_dir = self.mp4_output_dir.clone();
+            save_config(&self.config, None);
+        }
+        if clear_mp4_out {
+            self.mp4_output_dir.clear();
+            self.config.mp4_output_dir.clear();
+            save_config(&self.config, None);
+        }
+        if pick_mp4_out {
+            self.browse_mp4_output_dir();
+        }
+        if ffmpeg_changed {
+            self.config.ffmpeg_path = self.ffmpeg_path.clone();
+            save_config(&self.config, None);
+        }
+        if clear_ffmpeg {
+            self.ffmpeg_path.clear();
+            self.config.ffmpeg_path.clear();
+            save_config(&self.config, None);
+            self.request_ffmpeg_probe();
+        }
+        if pick_ffmpeg {
+            self.browse_ffmpeg_exe();
+        }
+        if probe_ffmpeg_now {
+            self.config.ffmpeg_path = self.ffmpeg_path.clone();
+            save_config(&self.config, None);
+            self.request_ffmpeg_probe();
         }
         if open_config_dir {
             Self::open_in_explorer(&config_path);
@@ -4219,21 +6333,35 @@ impl eframe::App for TifToAviApp {
                 .collect()
         });
         if !dropped.is_empty() && !self.running {
+            let mut avi_files: Vec<PathBuf> = Vec::new();
             let mut dirs: Vec<PathBuf> = Vec::new();
             for p in dropped {
-                let d = if p.is_dir() {
-                    Some(p)
-                } else {
-                    p.parent().map(|x| x.to_path_buf())
-                };
-                if let Some(d) = d {
-                    if !dirs.contains(&d) {
-                        dirs.push(d);
+                if p.is_file() {
+                    let is_avi = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("avi"))
+                        .unwrap_or(false);
+                    if is_avi {
+                        avi_files.push(p);
+                    } else if let Some(parent) = p.parent() {
+                        let d = parent.to_path_buf();
+                        if !dirs.contains(&d) {
+                            dirs.push(d);
+                        }
                     }
+                } else if p.is_dir() && !dirs.contains(&p) {
+                    dirs.push(p);
                 }
             }
+            if !avi_files.is_empty() {
+                self.import_avi_files(avi_files);
+            }
             for d in dirs {
-                self.import_folder_smart(d);
+                match self.mode {
+                    AppMode::TifToAvi => self.import_folder_smart(d),
+                    AppMode::AviToMp4 => self.import_avi_folder(d),
+                }
             }
         }
         self.drag_hover = !ctx.input(|i| i.raw.hovered_files.is_empty());
@@ -4246,10 +6374,16 @@ impl eframe::App for TifToAviApp {
         if !ctx.wants_keyboard_input() {
             let cmd = ctx.input(|i| i.modifiers.command);
             if cmd && ctx.input(|i| i.key_pressed(egui::Key::O)) && !self.running {
-                self.browse_add_folder();
+                match self.mode {
+                    AppMode::TifToAvi => self.browse_add_folder(),
+                    AppMode::AviToMp4 => self.browse_add_avi_files(),
+                }
             }
             if cmd && ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !self.running {
-                self.start_export(false);
+                match self.mode {
+                    AppMode::TifToAvi => self.start_export(false),
+                    AppMode::AviToMp4 => self.start_mp4_export(false),
+                }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 if self.running {
@@ -4286,7 +6420,12 @@ impl eframe::App for TifToAviApp {
             }
         }
 
-        if self.running || self.importing || self.items.iter().any(|i| i.scanning) {
+        if self.running
+            || self.importing
+            || self.ffmpeg_probing
+            || self.items.iter().any(|i| i.scanning)
+            || self.mp4_items.iter().any(|i| i.scanning)
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
@@ -4333,7 +6472,10 @@ impl eframe::App for TifToAviApp {
                         .stroke(egui::Stroke::new(1.0_f32, border()))
                         .inner_margin(egui::Margin::same(10)),
                 )
-                .show(ctx, |ui| self.draw_queue_sidebar(ui));
+                .show(ctx, |ui| match self.mode {
+                    AppMode::TifToAvi => self.draw_queue_sidebar(ui),
+                    AppMode::AviToMp4 => self.draw_mp4_sidebar(ui),
+                });
         }
 
         // 4. Right Collapsible Output Inspector
@@ -4349,13 +6491,19 @@ impl eframe::App for TifToAviApp {
                         .stroke(egui::Stroke::new(1.0_f32, border()))
                         .inner_margin(egui::Margin::same(12)),
                 )
-                .show(ctx, |ui| self.draw_inspector(ui));
+                .show(ctx, |ui| match self.mode {
+                    AppMode::TifToAvi => self.draw_inspector(ui),
+                    AppMode::AviToMp4 => self.draw_mp4_inspector(ui),
+                });
         }
 
         // 5. Center Frameless Viewport + Timeline
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(canvas_bg()).inner_margin(0.0))
-            .show(ctx, |ui| self.draw_center_viewport(ui));
+            .show(ctx, |ui| match self.mode {
+                AppMode::TifToAvi => self.draw_center_viewport(ui),
+                AppMode::AviToMp4 => self.draw_mp4_center(ui),
+            });
 
         // Modals
         self.draw_settings_window(ctx);
@@ -4381,10 +6529,14 @@ impl eframe::App for TifToAviApp {
                 egui::Stroke::new(2.5_f32, primary()),
                 egui::StrokeKind::Inside,
             );
+            let drop_msg = match self.mode {
+                AppMode::TifToAvi => "松开鼠标以载入 TIF 序列、批量目录或 AVI 文件",
+                AppMode::AviToMp4 => "松开鼠标以添加 AVI 视频或含 AVI 目录",
+            };
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "松开鼠标以载入 TIF 序列或批量目录",
+                drop_msg,
                 egui::FontId::proportional(20.0),
                 primary(),
             );

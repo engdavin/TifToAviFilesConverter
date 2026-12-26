@@ -13,14 +13,18 @@ path = "src/lib.rs"
 name = "TifToAviConverter"
 path = "src/main.rs"
 
+[features]
+default = ["legacy-egui"]
+legacy-egui = ["dep:eframe", "dep:rfd"]
+
 [dependencies]
 anyhow = "1"
 chrono = "0.4"
-eframe = "0.31"
+eframe = { version = "0.31", optional = true }
 image = { version = "0.25", default-features = false, features = ["tiff"] }
 jpeg-encoder = "0.6"
 regex = "1"
-rfd = "0.15"
+rfd = { version = "0.15", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

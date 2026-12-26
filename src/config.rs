@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const VALID_CODECS: [&str; 5] = ["AUTO", "MJPG", "DIVX", "IYUV", "XVID"];
+const VALID_MP4_MODES: [&str; 3] = ["visual_lossless", "math_lossless", "remux_copy"];
+const VALID_MP4_PRESETS: [&str; 3] = ["fast", "medium", "slow"];
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppConfig {
@@ -17,6 +19,14 @@ pub struct AppConfig {
     pub resize_to_first: bool,
     pub verify_output: bool,
     pub dark_mode: bool,
+    pub ffmpeg_path: String,
+    pub auto_export_mp4: bool,
+    pub mp4_mode: String,
+    pub mp4_preset: String,
+    pub mp4_faststart: bool,
+    pub mp4_keep_audio: bool,
+    pub mp4_keep_source_avi: bool,
+    pub mp4_output_dir: String,
 }
 
 impl Default for AppConfig {
@@ -31,6 +41,14 @@ impl Default for AppConfig {
             resize_to_first: true,
             verify_output: true,
             dark_mode: false,
+            ffmpeg_path: String::new(),
+            auto_export_mp4: false,
+            mp4_mode: "visual_lossless".to_string(),
+            mp4_preset: "medium".to_string(),
+            mp4_faststart: true,
+            mp4_keep_audio: true,
+            mp4_keep_source_avi: true,
+            mp4_output_dir: String::new(),
         }
     }
 }
@@ -111,6 +129,24 @@ pub fn load_config(config_path: Option<&Path>) -> AppConfig {
         .filter(|c| VALID_CODECS.contains(&c.as_str()))
         .unwrap_or_else(|| defaults.codec.clone());
 
+    let mp4_mode = raw
+        .get("mp4_mode")
+        .map(|v| match v {
+            Value::String(s) => s.trim().to_lowercase(),
+            other => other.to_string().trim().to_lowercase(),
+        })
+        .filter(|m| VALID_MP4_MODES.contains(&m.as_str()))
+        .unwrap_or_else(|| defaults.mp4_mode.clone());
+
+    let mp4_preset = raw
+        .get("mp4_preset")
+        .map(|v| match v {
+            Value::String(s) => s.trim().to_lowercase(),
+            other => other.to_string().trim().to_lowercase(),
+        })
+        .filter(|p| VALID_MP4_PRESETS.contains(&p.as_str()))
+        .unwrap_or_else(|| defaults.mp4_preset.clone());
+
     AppConfig {
         input_folder: coerce_string(raw.get("input_folder"), &defaults.input_folder),
         output_folder: coerce_string(raw.get("output_folder"), &defaults.output_folder),
@@ -124,6 +160,17 @@ pub fn load_config(config_path: Option<&Path>) -> AppConfig {
         resize_to_first: coerce_bool(raw.get("resize_to_first"), defaults.resize_to_first),
         verify_output: coerce_bool(raw.get("verify_output"), defaults.verify_output),
         dark_mode: coerce_bool(raw.get("dark_mode"), defaults.dark_mode),
+        ffmpeg_path: coerce_string(raw.get("ffmpeg_path"), &defaults.ffmpeg_path),
+        auto_export_mp4: coerce_bool(raw.get("auto_export_mp4"), defaults.auto_export_mp4),
+        mp4_mode,
+        mp4_preset,
+        mp4_faststart: coerce_bool(raw.get("mp4_faststart"), defaults.mp4_faststart),
+        mp4_keep_audio: coerce_bool(raw.get("mp4_keep_audio"), defaults.mp4_keep_audio),
+        mp4_keep_source_avi: coerce_bool(
+            raw.get("mp4_keep_source_avi"),
+            defaults.mp4_keep_source_avi,
+        ),
+        mp4_output_dir: coerce_string(raw.get("mp4_output_dir"), &defaults.mp4_output_dir),
     }
 }
 

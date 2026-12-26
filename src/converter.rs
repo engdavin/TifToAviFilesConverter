@@ -7,9 +7,14 @@ use image::{DynamicImage, RgbImage};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::Duration;
 use thiserror::Error;
 
 pub const SUPPORTED_EXTENSIONS: [&str; 2] = [".tif", ".tiff"];
@@ -31,14 +36,14 @@ impl ConvertError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FrameItem {
     pub filename: String,
     pub index: usize,
     pub filepath: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ScanResult {
     pub input_folder: PathBuf,
     pub prefix: String,
@@ -55,6 +60,15 @@ impl ScanResult {
     /// Return normalized timeline positions (0.0..=1.0) and missing frame counts
     /// for each index gap between consecutive frames.
     pub fn missing_gap_positions(&self) -> Vec<(f32, usize)> {
+        self.missing_gap_details()
+            .into_iter()
+            .map(|(pos, missing, _, _)| (pos, missing))
+            .collect()
+    }
+
+    /// Return normalized timeline positions (0.0..=1.0), missing frame counts,
+    /// previous frame index, and next frame index for each index gap.
+    pub fn missing_gap_details(&self) -> Vec<(f32, usize, usize, usize)> {
         if self.frames.len() < 2 || self.missing_indices_count == 0 {
             return Vec::new();
         }
@@ -64,11 +78,93 @@ impl ScanResult {
             if w[1].index > w[0].index + 1 {
                 let missing = w[1].index - w[0].index - 1;
                 let pos = ((i as f32) + 0.5) / denom;
-                gaps.push((pos.clamp(0.0, 1.0), missing));
+                gaps.push((pos.clamp(0.0, 1.0), missing, w[0].index, w[1].index));
             }
         }
         gaps
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mp4Mode {
+    VisualLossless,
+    MathLossless,
+    RemuxCopy,
+}
+
+impl Mp4Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mp4Mode::VisualLossless => "visual_lossless",
+            Mp4Mode::MathLossless => "math_lossless",
+            Mp4Mode::RemuxCopy => "remux_copy",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_lowercase().as_str() {
+            "math_lossless" => Mp4Mode::MathLossless,
+            "remux_copy" => Mp4Mode::RemuxCopy,
+            _ => Mp4Mode::VisualLossless,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Mp4Mode::VisualLossless => "视觉无损 · 高兼容（推荐）",
+            Mp4Mode::MathLossless => "数学无损 · 科研存档（CRF 0）",
+            Mp4Mode::RemuxCopy => "极速无损封装（零重编码）",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Mp4Mode::VisualLossless => "视觉无损",
+            Mp4Mode::MathLossless => "数学无损",
+            Mp4Mode::RemuxCopy => "极速封装",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Mp4Options {
+    pub input_avi: String,
+    pub output_mp4: String,
+    pub mode: Mp4Mode,
+    pub preset: String,
+    pub faststart: bool,
+    pub keep_audio: bool,
+    pub keep_source_avi: bool,
+    pub ffmpeg_path: String,
+}
+
+impl Default for Mp4Options {
+    fn default() -> Self {
+        Self {
+            input_avi: String::new(),
+            output_mp4: String::new(),
+            mode: Mp4Mode::VisualLossless,
+            preset: "medium".to_string(),
+            faststart: true,
+            keep_audio: true,
+            keep_source_avi: true,
+            ffmpeg_path: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Mp4Result {
+    pub input_avi: String,
+    pub output_mp4: String,
+    pub mode: Mp4Mode,
+    pub source_codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: usize,
+    pub source_size_bytes: u64,
+    pub output_size_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +176,11 @@ pub struct ConversionOptions {
     pub codec: String,
     pub resize_to_first: bool,
     pub verify_output: bool,
+    pub also_export_mp4: bool,
+    pub mp4_mode: Mp4Mode,
+    pub mp4_preset: String,
+    pub mp4_faststart: bool,
+    pub ffmpeg_path: String,
 }
 
 impl Default for ConversionOptions {
@@ -92,11 +193,16 @@ impl Default for ConversionOptions {
             codec: "AUTO".to_string(),
             resize_to_first: true,
             verify_output: true,
+            also_export_mp4: false,
+            mp4_mode: Mp4Mode::VisualLossless,
+            mp4_preset: "medium".to_string(),
+            mp4_faststart: true,
+            ffmpeg_path: String::new(),
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ConversionResult {
     pub output_video: String,
     pub codec_used: String,
@@ -110,6 +216,8 @@ pub struct ConversionResult {
     pub file_size_bytes: u64,
     pub verified: bool,
     pub verified_frame_count: Option<usize>,
+    pub output_mp4: Option<String>,
+    pub mp4_size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -481,6 +589,44 @@ pub fn read_preview_rgba(
     Ok((iw, ih, rgba))
 }
 
+/// Read a frame and encode it as a compact JPEG preview suitable for binary IPC transfer.
+/// Returns (width, height, jpeg_bytes).
+pub fn read_preview_jpeg(
+    filepath: &Path,
+    max_size: (u32, u32),
+    quality: u8,
+) -> Result<(u32, u32, Vec<u8>), ConvertError> {
+    let bgr = read_image_bgr(filepath)?;
+    let rgb = bgr.to_rgb_image();
+    let (w, h) = (rgb.width(), rgb.height());
+    let scale = ((max_size.0 as f64 / w as f64).min(max_size.1 as f64 / h as f64)).min(1.0);
+    let img = if scale < 1.0 {
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        image::imageops::resize(&rgb, nw, nh, FilterType::Triangle)
+    } else {
+        rgb
+    };
+    let (iw, ih) = (img.width(), img.height());
+    if iw > u16::MAX as u32 || ih > u16::MAX as u32 {
+        return Err(ConvertError::msg("预览分辨率超出 JPEG 编码上限"));
+    }
+    let mut jpeg = Vec::new();
+    {
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, quality.clamp(40, 98));
+        encoder.set_progressive(false);
+        encoder
+            .encode(
+                img.as_raw(),
+                iw as u16,
+                ih as u16,
+                jpeg_encoder::ColorType::Rgb,
+            )
+            .map_err(|e| ConvertError::msg(format!("JPEG 预览编码失败: {e}")))?;
+    }
+    Ok((iw, ih, jpeg))
+}
+
 /// Scan folder for TIF/TIFF files, detect prefixes, sort frames, and read dimensions.
 pub fn scan_tif_folder(
     input_folder: &Path,
@@ -621,6 +767,7 @@ fn open_video_writer<L: FnMut(&str, &str)>(
     fps: f64,
     size: (u32, u32),
     codec: &str,
+    ffmpeg_path: &str,
     log: &mut L,
 ) -> Result<(VideoEncoder, String), ConvertError> {
     let requested = codec.trim().to_uppercase();
@@ -669,7 +816,9 @@ fn open_video_writer<L: FnMut(&str, &str)>(
                 }
             }
             "DIVX" | "XVID" => {
-                match FfmpegEncoder::spawn(output_path, size.0, size.1, fps, candidate) {
+                let bin = avi::resolve_ffmpeg_executable(Some(ffmpeg_path))
+                    .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+                match FfmpegEncoder::spawn_with_bin(&bin, output_path, size.0, size.1, fps, candidate) {
                     Ok(enc) => {
                         emit_log(log, "INFO", format!("使用编码器: {candidate}"));
                         return Ok((VideoEncoder::Ffmpeg(enc), candidate.clone()));
@@ -826,6 +975,7 @@ where
         options.fps,
         (scan.width, scan.height),
         &options.codec,
+        &options.ffmpeg_path,
         &mut log_cb,
     )?;
 
@@ -943,6 +1093,39 @@ where
         ),
     );
 
+    let mut output_mp4: Option<String> = None;
+    let mut mp4_size_bytes: Option<u64> = None;
+    if options.also_export_mp4 {
+        let mp4_path = suggest_mp4_path(&output_path, None);
+        let mp4_opts = Mp4Options {
+            input_avi: output_video.clone(),
+            output_mp4: mp4_path.to_string_lossy().to_string(),
+            mode: options.mp4_mode,
+            preset: options.mp4_preset.clone(),
+            faststart: options.mp4_faststart,
+            keep_audio: false,
+            keep_source_avi: true,
+            ffmpeg_path: options.ffmpeg_path.clone(),
+        };
+        emit_log(
+            &mut log_cb,
+            "INFO",
+            format!("同步生成 MP4（{}）: {}", options.mp4_mode.short_name(), mp4_opts.output_mp4),
+        );
+        let mp4_res = convert_avi_to_mp4(
+            &mp4_opts,
+            |cur, tot, name| {
+                if tot > 0 {
+                    progress_cb(cur.min(tot), tot, name);
+                }
+            },
+            |lvl, msg| emit_log(&mut log_cb, lvl, msg.to_string()),
+            cancel_event,
+        )?;
+        mp4_size_bytes = Some(mp4_res.output_size_bytes);
+        output_mp4 = Some(mp4_res.output_mp4);
+    }
+
     Ok(ConversionResult {
         output_video,
         codec_used,
@@ -956,6 +1139,407 @@ where
         file_size_bytes: file_size,
         verified,
         verified_frame_count,
+        output_mp4,
+        mp4_size_bytes,
+    })
+}
+
+/// Return true if a video FourCC can generally be stream-copied into an MP4 container safely.
+pub fn is_codec_mp4_remux_safe(codec: &str) -> bool {
+    matches!(
+        codec.trim().to_ascii_uppercase().as_str(),
+        "H264"
+            | "AVC1"
+            | "X264"
+            | "HEVC"
+            | "H265"
+            | "HVC1"
+            | "DIVX"
+            | "DX50"
+            | "XVID"
+            | "MP4V"
+            | "FMP4"
+            | "MPEG4"
+    )
+}
+
+/// Return true if a video FourCC represents raw/uncompressed frames unsupported by MP4 copy muxing.
+pub fn is_codec_raw_uncompressed(codec: &str) -> bool {
+    matches!(
+        codec.trim().to_ascii_uppercase().as_str(),
+        "IYUV" | "I420" | "YV12" | "YUY2" | "RGB" | "RAW" | "DIB"
+    )
+}
+
+/// Suggest an output `.mp4` path for a given `.avi` input.
+pub fn suggest_mp4_path(avi_path: &Path, out_dir: Option<&Path>) -> PathBuf {
+    let clean = absolute_lexical(avi_path);
+    let stem = clean
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("output_video");
+    let file_name = format!("{stem}.mp4");
+    if let Some(dir) = out_dir {
+        if !dir.as_os_str().is_empty() {
+            return absolute_lexical(dir).join(file_name);
+        }
+    }
+    match clean.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
+/// Extract current frame number from a line of ffmpeg `-progress pipe:1` output.
+pub fn parse_ffmpeg_progress_frame(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("frame=")?;
+    rest.trim().parse::<usize>().ok()
+}
+
+/// Build the ffmpeg command line argument list for converting an AVI file to MP4.
+pub fn build_ffmpeg_mp4_args(
+    input: &Path,
+    output: &Path,
+    options: &Mp4Options,
+    info: Option<&avi::AviInfo>,
+) -> Vec<String> {
+    let preset = match options.preset.trim().to_lowercase().as_str() {
+        "fast" | "slow" => options.preset.trim().to_lowercase(),
+        _ => "medium".to_string(),
+    };
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-nostats".to_string(),
+        "-i".to_string(),
+        input.to_string_lossy().to_string(),
+    ];
+
+    match options.mode {
+        Mp4Mode::VisualLossless => {
+            if let Some(i) = info {
+                if (i.width > 0 && i.width % 2 != 0) || (i.height > 0 && i.height % 2 != 0) {
+                    args.push("-vf".to_string());
+                    args.push("pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string());
+                }
+            }
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-crf".to_string(),
+                "17".to_string(),
+                "-preset".to_string(),
+                preset,
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        Mp4Mode::MathLossless => {
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-crf".to_string(),
+                "0".to_string(),
+                "-preset".to_string(),
+                preset,
+            ]);
+        }
+        Mp4Mode::RemuxCopy => {
+            args.extend(["-c:v".to_string(), "copy".to_string()]);
+        }
+    }
+
+    let copy_audio = options.keep_audio && info.map(|i| i.has_audio).unwrap_or(true);
+    if !copy_audio {
+        args.push("-an".to_string());
+    } else if options.mode == Mp4Mode::RemuxCopy {
+        args.extend(["-c:a".to_string(), "copy".to_string()]);
+    } else {
+        args.extend([
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            "192k".to_string(),
+        ]);
+    }
+
+    if options.faststart {
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+    }
+    args.push(output.to_string_lossy().to_string());
+    args
+}
+
+/// Convert an AVI file to MP4 using ffmpeg with ASCII-safe temporary output, real progress, and cancel support.
+pub fn convert_avi_to_mp4<F, L>(
+    options: &Mp4Options,
+    mut progress_cb: F,
+    mut log_cb: L,
+    cancel_event: Option<Arc<AtomicBool>>,
+) -> Result<Mp4Result, ConvertError>
+where
+    F: FnMut(usize, usize, &str),
+    L: FnMut(&str, &str),
+{
+    let input_trimmed = options.input_avi.trim();
+    if input_trimmed.is_empty() {
+        return Err(ConvertError::msg("输入 AVI 路径不能为空"));
+    }
+    let input_path = absolute_lexical(Path::new(input_trimmed));
+    if !input_path.is_file() {
+        return Err(ConvertError::msg(format!(
+            "输入 AVI 文件不存在: {}",
+            input_path.display()
+        )));
+    }
+
+    let out_trimmed = options.output_mp4.trim();
+    let mut output_path = if out_trimmed.is_empty() {
+        suggest_mp4_path(&input_path, None)
+    } else {
+        absolute_lexical(Path::new(out_trimmed))
+    };
+    let mut out_str = output_path.to_string_lossy().to_string();
+    if !out_str.to_lowercase().ends_with(".mp4") {
+        out_str.push_str(".mp4");
+        output_path = PathBuf::from(&out_str);
+    }
+
+    if is_cancelled(&cancel_event) {
+        return Err(ConvertError::Cancelled("转换已取消".to_string()));
+    }
+
+    let info_opt = match avi::parse_avi(&input_path) {
+        Ok(info) => Some(info),
+        Err(e) => {
+            emit_log(
+                &mut log_cb,
+                "WARN",
+                format!("解析 AVI 头失败（仍尝试通过 ffmpeg 转换）: {e}"),
+            );
+            None
+        }
+    };
+
+    let source_codec = info_opt
+        .as_ref()
+        .map(|i| i.codec.clone())
+        .unwrap_or_else(|| "UNKNOWN".to_string());
+    let total_frames = info_opt.as_ref().map(|i| i.frame_count).unwrap_or(0);
+    let source_size_bytes = info_opt
+        .as_ref()
+        .map(|i| i.file_size_bytes)
+        .or_else(|| fs::metadata(&input_path).ok().map(|m| m.len()))
+        .unwrap_or(0);
+
+    if options.mode == Mp4Mode::RemuxCopy {
+        if is_codec_raw_uncompressed(&source_codec) {
+            return Err(ConvertError::msg(format!(
+                "源视频编码为无压缩 {source_codec}，MP4 容器不支持零重编码封装，请切换为「视觉无损」或「数学无损」模式。"
+            )));
+        }
+        if !is_codec_mp4_remux_safe(&source_codec) {
+            emit_log(
+                &mut log_cb,
+                "WARN",
+                format!(
+                    "源编码为 {source_codec}，强行零重编码封装至 MP4 后部分播放器可能无法播放，建议使用「视觉无损」或「数学无损」模式。"
+                ),
+            );
+        }
+    }
+
+    let ffmpeg_bin = {
+        let custom = options.ffmpeg_path.trim().trim_matches('"').trim_matches('\'');
+        if !custom.is_empty() {
+            let p = PathBuf::from(custom);
+            if !p.is_file() {
+                return Err(ConvertError::msg(format!(
+                    "指定的 ffmpeg 文件不存在: {custom}"
+                )));
+            }
+            p
+        } else {
+            avi::resolve_ffmpeg_executable(None).ok_or_else(|| {
+                ConvertError::msg(
+                    "未检测到 ffmpeg。可点击「一键自动下载」安装到本地缓存，或在「设置 → FFmpeg 引擎」中手动指定 ffmpeg.exe 路径。",
+                )
+            })?
+        }
+    };
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let temp_dir = tempfile::Builder::new()
+        .prefix("avi2mp4_")
+        .tempdir()
+        .map_err(|e| ConvertError::msg(format!("无法创建临时目录: {e}")))?;
+    let temp_mp4 = temp_dir.path().join("output.mp4");
+
+    let args = build_ffmpeg_mp4_args(&input_path, &temp_mp4, options, info_opt.as_ref());
+    let file_name = input_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("video.avi")
+        .to_string();
+
+    emit_log(
+        &mut log_cb,
+        "INFO",
+        format!(
+            "开始转换 MP4: {file_name} | 模式: {} | 源编码: {source_codec}",
+            options.mode.display_name()
+        ),
+    );
+
+    let mut cmd = Command::new(&ffmpeg_bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ConvertError::msg(format!("无法启动 ffmpeg ({}): {e}", ffmpeg_bin.display())))?;
+
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let (prog_tx, prog_rx) = mpsc::channel::<usize>();
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(frame) = parse_ffmpeg_progress_frame(&line) {
+                    if prog_tx.send(frame).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+    });
+
+    let mut last_frame = 0usize;
+    let status = loop {
+        if is_cancelled(&cancel_event) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(ConvertError::Cancelled("用户取消了 MP4 转换".to_string()));
+        }
+
+        match prog_rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(frame) => {
+                last_frame = frame;
+                progress_cb(frame, total_frames, &file_name);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+
+        if let Some(st) = child
+            .try_wait()
+            .map_err(|e| ConvertError::msg(format!("等待 ffmpeg 失败: {e}")))?
+        {
+            break st;
+        }
+    };
+
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let detail = stderr_text.trim();
+        let msg = if detail.is_empty() {
+            format!("ffmpeg 转换失败（退出码: {status}）")
+        } else {
+            format!("ffmpeg 转换失败: {detail}")
+        };
+        return Err(ConvertError::msg(msg));
+    }
+
+    let tmp_len = fs::metadata(&temp_mp4).map(|m| m.len()).unwrap_or(0);
+    if tmp_len == 0 {
+        return Err(ConvertError::msg("ffmpeg 结束但未生成有效的 MP4 文件"));
+    }
+
+    if output_path.exists() {
+        let _ = fs::remove_file(&output_path);
+    }
+    move_file(&temp_mp4, &output_path)?;
+
+    let output_size_bytes = fs::metadata(&output_path)?.len();
+    progress_cb(
+        total_frames.max(last_frame).max(1),
+        total_frames.max(last_frame).max(1),
+        &file_name,
+    );
+
+    if !options.keep_source_avi && input_path != output_path {
+        match fs::remove_file(&input_path) {
+            Ok(()) => emit_log(
+                &mut log_cb,
+                "INFO",
+                format!("已删除源 AVI 文件: {}", input_path.display()),
+            ),
+            Err(e) => emit_log(
+                &mut log_cb,
+                "WARN",
+                format!("MP4 已生成，但删除源 AVI 失败: {e}"),
+            ),
+        }
+    }
+
+    let final_frames = if last_frame > 0 { last_frame } else { total_frames };
+    emit_log(
+        &mut log_cb,
+        "SUCCESS",
+        format!(
+            "MP4 生成完成: {} | 大小: {:.2} MB（原 AVI {:.2} MB）",
+            output_path.display(),
+            output_size_bytes as f64 / (1024.0 * 1024.0),
+            source_size_bytes as f64 / (1024.0 * 1024.0)
+        ),
+    );
+
+    Ok(Mp4Result {
+        input_avi: input_path.to_string_lossy().to_string(),
+        output_mp4: output_path.to_string_lossy().to_string(),
+        mode: options.mode,
+        source_codec,
+        width: info_opt.as_ref().map(|i| i.width).unwrap_or(0),
+        height: info_opt.as_ref().map(|i| i.height).unwrap_or(0),
+        frame_count: final_frames,
+        source_size_bytes,
+        output_size_bytes,
     })
 }
 

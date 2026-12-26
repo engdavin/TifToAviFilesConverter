@@ -403,7 +403,18 @@ impl FfmpegEncoder {
         fps: f64,
         tag: &str,
     ) -> Result<Self, String> {
-        let mut cmd = Command::new("ffmpeg");
+        Self::spawn_with_bin(Path::new("ffmpeg"), output, width, height, fps, tag)
+    }
+
+    pub fn spawn_with_bin(
+        ffmpeg_bin: &Path,
+        output: &Path,
+        width: u32,
+        height: u32,
+        fps: f64,
+        tag: &str,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(ffmpeg_bin);
         cmd.args([
             "-y",
             "-hide_banner",
@@ -483,18 +494,170 @@ impl Drop for FfmpegEncoder {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+fn clean_ffmpeg_path_str(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string()
+}
+
+fn run_ffmpeg_version(bin: &Path) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("无法执行 ffmpeg ({}): {e}", bin.display()))?;
+    if !output.status.success() {
+        return Err(format!("ffmpeg 返回异常状态: {}", output.status));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_line = stdout
+        .lines()
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ffmpeg 可用".to_string());
+    Ok(first_line)
+}
+
+/// Resolve an executable path for ffmpeg:
+/// 1) explicit custom_path if it points to an existing file
+/// Return the managed local cache path where one-click downloaded ffmpeg is stored.
+pub fn get_managed_ffmpeg_path() -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    if cfg!(windows) {
+        for var in ["LOCALAPPDATA", "APPDATA"] {
+            if let Ok(base) = std::env::var(var) {
+                let trimmed = base.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed)
+                        .join("TifToAviConverter")
+                        .join("bin")
+                        .join(bin_name);
+                }
+            }
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".tif_to_avi_converter")
+        .join("bin")
+        .join(bin_name)
+}
+
+/// Verify an ffmpeg executable by running `ffmpeg -version` and returning its first line.
+pub fn verify_ffmpeg_binary(path: &Path) -> Result<String, String> {
+    run_ffmpeg_version(path)
+}
+
+/// Resolve ffmpeg executable in order:
+/// 1) user-specified custom_path (if non-empty and exists)
+/// 2) ffmpeg(.exe) placed beside the current application binary
+/// 3) managed local cache path returned by `get_managed_ffmpeg_path()`
+/// 4) "ffmpeg" available on system PATH
+pub fn resolve_ffmpeg_executable(custom_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = custom_path {
+        let cleaned = clean_ffmpeg_path_str(raw);
+        if !cleaned.is_empty() {
+            let p = PathBuf::from(&cleaned);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = if cfg!(windows) {
+                dir.join("ffmpeg.exe")
+            } else {
+                dir.join("ffmpeg")
+            };
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let managed = get_managed_ffmpeg_path();
+    if managed.is_file() {
+        return Some(managed);
+    }
+    let path_bin = PathBuf::from("ffmpeg");
+    if run_ffmpeg_version(&path_bin).is_ok() {
+        return Some(path_bin);
+    }
+    None
+}
+
+/// Probe ffmpeg availability and return (resolved_path, first_version_line).
+pub fn probe_ffmpeg(custom_path: Option<&str>) -> Result<(PathBuf, String), String> {
+    if let Some(raw) = custom_path {
+        let cleaned = clean_ffmpeg_path_str(raw);
+        if !cleaned.is_empty() {
+            let p = PathBuf::from(&cleaned);
+            if !p.is_file() {
+                return Err(format!("指定的 ffmpeg 文件不存在: {cleaned}"));
+            }
+            let ver = run_ffmpeg_version(&p)?;
+            return Ok((p, ver));
+        }
+    }
+    let bin = resolve_ffmpeg_executable(None).ok_or_else(|| {
+        "未检测到 ffmpeg（未在程序目录、本地缓存或系统 PATH 中找到）。可点击「一键自动下载」自动安装，或在「设置」中手动指定路径。"
+            .to_string()
+    })?;
+    let ver = run_ffmpeg_version(&bin)?;
+    Ok((bin, ver))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct AviInfo {
     pub frame_count: usize,
     pub width: u32,
     pub height: u32,
+    pub fps: f64,
+    pub codec: String,
+    pub has_audio: bool,
+    pub file_size_bytes: u64,
 }
 
 struct ParseState {
     width: u32,
     height: u32,
+    fps: f64,
+    codec_strh: String,
+    codec_strf: String,
+    has_audio: bool,
+    in_video_strl: bool,
     frame_count: usize,
     idx_entries: usize,
+}
+
+fn parse_fourcc_printable(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let slice = &bytes[0..4];
+    if slice.iter().all(|&b| b.is_ascii_graphic() || b == b' ') {
+        let s = std::str::from_utf8(slice).ok()?.trim().to_ascii_uppercase();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
 }
 
 fn parse_avi_range(
@@ -523,11 +686,24 @@ fn parse_avi_range(
         if &id == b"LIST" && data_start + 4 <= end {
             let mut typ = [0u8; 4];
             file.read_exact(&mut typ)?;
+            let prev_in_video = state.in_video_strl;
+            if &typ == b"strl" {
+                state.in_video_strl = false;
+            }
             parse_avi_range(file, data_start + 4, data_end, state)?;
+            if &typ == b"strl" {
+                state.in_video_strl = prev_in_video;
+            }
         } else if &id == b"avih" {
             let take = size.min(56) as usize;
             let mut data = vec![0u8; take];
             file.read_exact(&mut data)?;
+            if data.len() >= 4 {
+                let micro_per_frame = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                if micro_per_frame > 0 && state.fps == 0.0 {
+                    state.fps = 1_000_000.0 / micro_per_frame as f64;
+                }
+            }
             if data.len() >= 40 {
                 let w = u32::from_le_bytes([data[32], data[33], data[34], data[35]]);
                 let h = u32::from_le_bytes([data[36], data[37], data[38], data[39]]);
@@ -538,18 +714,55 @@ fn parse_avi_range(
                     state.height = h;
                 }
             }
+        } else if &id == b"strh" {
+            let take = size.min(56) as usize;
+            let mut data = vec![0u8; take];
+            file.read_exact(&mut data)?;
+            if data.len() >= 4 {
+                let fcc_type = &data[0..4];
+                if fcc_type == b"auds" {
+                    state.has_audio = true;
+                    state.in_video_strl = false;
+                } else if fcc_type == b"vids" {
+                    state.in_video_strl = true;
+                    if data.len() >= 8 && state.codec_strh.is_empty() {
+                        if let Some(cc) = parse_fourcc_printable(&data[4..8]) {
+                            state.codec_strh = cc;
+                        }
+                    }
+                    if data.len() >= 28 {
+                        let scale = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
+                        let rate = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
+                        if scale > 0 && rate > 0 {
+                            state.fps = rate as f64 / scale as f64;
+                        }
+                    }
+                }
+            }
         } else if &id == b"strf" {
             let take = size.min(40) as usize;
             let mut data = vec![0u8; take];
             file.read_exact(&mut data)?;
-            if data.len() >= 12 {
-                let w = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let h = i32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                if w > 0 {
-                    state.width = w as u32;
+            if state.in_video_strl || (state.width == 0 && state.height == 0) {
+                if data.len() >= 12 {
+                    let w = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                    let h = i32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+                    if w > 0 {
+                        state.width = w as u32;
+                    }
+                    if h != 0 {
+                        state.height = h.unsigned_abs();
+                    }
                 }
-                if h != 0 {
-                    state.height = h.unsigned_abs();
+                if data.len() >= 20 && state.in_video_strl {
+                    let comp = &data[16..20];
+                    if comp == [0, 0, 0, 0] {
+                        if state.codec_strf.is_empty() {
+                            state.codec_strf = "RGB".to_string();
+                        }
+                    } else if let Some(cc) = parse_fourcc_printable(comp) {
+                        state.codec_strf = cc;
+                    }
                 }
             }
         } else if id[2] == b'd'
@@ -571,10 +784,13 @@ fn parse_avi_range(
     Ok(())
 }
 
-/// Parse a generated AVI file and return real frame count and resolution.
+/// Parse an AVI file and return real frame count, resolution, fps, codec FourCC, audio flag, and size.
 pub fn parse_avi(path: &Path) -> Result<AviInfo, String> {
     let mut file = File::open(path).map_err(|e| format!("无法打开视频文件: {e}"))?;
-    let file_len = file.metadata().map_err(|e| format!("无法读取文件信息: {e}"))?.len();
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("无法读取文件信息: {e}"))?
+        .len();
     let mut head = [0u8; 12];
     file.read_exact(&mut head)
         .map_err(|_| "视频文件过小或已损坏".to_string())?;
@@ -585,6 +801,11 @@ pub fn parse_avi(path: &Path) -> Result<AviInfo, String> {
     let mut state = ParseState {
         width: 0,
         height: 0,
+        fps: 0.0,
+        codec_strh: String::new(),
+        codec_strf: String::new(),
+        has_audio: false,
+        in_video_strl: false,
         frame_count: 0,
         idx_entries: 0,
     };
@@ -595,10 +816,27 @@ pub fn parse_avi(path: &Path) -> Result<AviInfo, String> {
     } else {
         state.idx_entries
     };
+    let codec = if !state.codec_strf.is_empty() && state.codec_strf != "RGB" {
+        state.codec_strf
+    } else if !state.codec_strh.is_empty() {
+        state.codec_strh
+    } else if !state.codec_strf.is_empty() {
+        state.codec_strf
+    } else {
+        "UNKNOWN".to_string()
+    };
     Ok(AviInfo {
         frame_count,
         width: state.width,
         height: state.height,
+        fps: if state.fps.is_finite() && state.fps > 0.0 {
+            state.fps
+        } else {
+            0.0
+        },
+        codec: codec.trim().to_ascii_uppercase(),
+        has_audio: state.has_audio,
+        file_size_bytes: file_len,
     })
 }
 
