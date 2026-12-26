@@ -28,6 +28,14 @@ interface SettingsModalProps {
   onResetDefaults: () => void;
 }
 
+function shortFfmpegVersion(version: string | null): string {
+  if (!version) return "FFmpeg";
+  const m = version.match(/ffmpeg\s+version\s+([^\s-]+)/i);
+  if (m) return `FFmpeg ${m[1]}`;
+  const idx = version.toLowerCase().indexOf("copyright");
+  return (idx > 0 ? version.slice(0, idx) : version).trim();
+}
+
 export function SettingsModal({
   open,
   darkMode,
@@ -73,17 +81,12 @@ export function SettingsModal({
         </div>
 
         {/* Body (VS Code Settings page style) */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5 bg-[var(--editor-bg)]">
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 bg-[var(--editor-bg)]">
           {/* General */}
           <section className="space-y-3">
             <SectionLabel>外观与通用</SectionLabel>
-            <div className="pb-3 border-b border-[var(--border)] flex items-center justify-between gap-4">
-              <div>
-                <p className="text-[13px] font-semibold text-[var(--text)]">颜色主题</p>
-                <p className="text-[11.5px] text-[var(--muted)]">
-                  在 VS Code Light Modern（浅色白底）与 Dark Modern（深色）间切换
-                </p>
-              </div>
+            <div className="pb-2.5 border-b border-[var(--border)] flex items-center justify-between gap-4">
+              <p className="text-[13px] font-semibold text-[var(--text)]">颜色主题</p>
               <div className="w-[152px] shrink-0">
                 <SegmentedControl
                   size="sm"
@@ -97,11 +100,8 @@ export function SettingsModal({
               </div>
             </div>
 
-            <div>
+            <div className="space-y-1.5">
               <p className="text-[13px] font-semibold text-[var(--text)]">批量默认输出目录</p>
-              <p className="text-[11.5px] text-[var(--muted)] mb-1.5">
-                导入多个 TIF 子文件夹时的默认视频保存位置
-              </p>
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"
@@ -135,19 +135,16 @@ export function SettingsModal({
           {/* FFmpeg & MP4 */}
           <section className="space-y-3 pt-1 border-t border-[var(--border)]">
             <div className="pt-2">
-              <SectionLabel>FFmpeg 引擎（MP4 转换与 DIVX / XVID）</SectionLabel>
+              <SectionLabel>FFmpeg 引擎</SectionLabel>
             </div>
-            <div>
-              <p className="text-[13px] font-semibold text-[var(--text)]">ffmpeg 可执行文件路径</p>
-              <p className="text-[11.5px] text-[var(--muted)] mb-1.5">
-                留空则自动查找程序同目录或系统 PATH 中的 ffmpeg
-              </p>
+            <div className="space-y-1.5">
+              <p className="text-[13px] font-semibold text-[var(--text)]">FFmpeg 路径</p>
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"
                   disabled={ffmpegDownload.active}
                   value={ffmpegPath}
-                  placeholder="自动检测 (PATH / 程序目录 / 本地缓存)"
+                  placeholder="自动检测"
                   onChange={(e) => onFfmpegPathChange(e.target.value)}
                   className="vsc-input h-[28px] flex-1 min-w-0 px-2.5 text-[12px] selectable disabled:opacity-60"
                 />
@@ -186,27 +183,36 @@ export function SettingsModal({
                 </IconButton>
               </div>
               {ffmpegProbing ? (
-                <p className="mt-1.5 text-[11px] text-[var(--muted)]">正在检测 FFmpeg...</p>
+                <p className="text-[11px] text-[var(--muted)]">正在检测...</p>
               ) : ffmpegStatus ? (
                 <p
-                  className="mt-1.5 text-[11px] break-all"
+                  title={
+                    ffmpegStatus.ok
+                      ? `${ffmpegStatus.version ?? ""}\n${ffmpegStatus.path ?? ""}`.trim()
+                      : ffmpegStatus.error ?? undefined
+                  }
+                  className="text-[11px] break-all selectable"
                   style={{ color: ffmpegStatus.ok ? "var(--success)" : "var(--warn)" }}
                 >
                   {ffmpegStatus.ok
-                    ? `✓ ${ffmpegStatus.version}（${ffmpegStatus.path}）`
-                    : `⚠ ${ffmpegStatus.error}`}
+                    ? `✓ 已就绪 · ${shortFfmpegVersion(ffmpegStatus.version)}${ffmpegStatus.path ? `（${ffmpegStatus.path}）` : ""}`
+                    : "⚠ 未检测到 FFmpeg"}
                 </p>
               ) : null}
 
               {/* Managed one-click download */}
-              <div className="mt-2.5 rounded-[5px] bg-[var(--workbench-bg)] border border-[var(--border)] p-3 space-y-2">
+              <div
+                className={`rounded-[5px] bg-[var(--workbench-bg)] border border-[var(--border)] space-y-2 ${
+                  ffmpegDownload.active || ffmpegDownload.error ? "p-3" : "px-3 py-2"
+                }`}
+              >
                 {ffmpegDownload.active ? (
                   <>
                     <div className="flex items-center justify-between gap-2 text-[12px]">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <Loader2 className="w-3.5 h-3.5 text-[var(--primary)] animate-spin shrink-0" />
                         <span className="font-medium text-[var(--text)] truncate">
-                          {ffmpegDownload.stage || "正在下载 FFmpeg..."}
+                          {ffmpegDownload.stage || "正在下载..."}
                         </span>
                       </div>
                       <button
@@ -226,7 +232,7 @@ export function SettingsModal({
                       />
                     </div>
                     <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)] tabular-nums">
-                      <span className="truncate">{ffmpegDownload.source || "自动选择镜像源"}</span>
+                      <span className="truncate">{ffmpegDownload.source || "自动选源"}</span>
                       <span className="shrink-0 font-mono-num">
                         {ffmpegDownload.totalBytes > 0
                           ? `${formatBytes(ffmpegDownload.downloadedBytes)} / ${formatBytes(ffmpegDownload.totalBytes)}`
@@ -238,14 +244,15 @@ export function SettingsModal({
                     </div>
                   </>
                 ) : (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0 flex-1">
-                      <p className="text-[12px] font-medium text-[var(--text)]">
-                        内置缓存一键下载（国内镜像优先）
-                      </p>
+                      <p className="text-[12px] font-medium text-[var(--text)]">内置 FFmpeg</p>
                       <p
-                        title={managedFfmpegPath || undefined}
-                        className="text-[11px] text-[var(--muted)] truncate font-mono-num"
+                        title={
+                          managedFfmpegPath ||
+                          "%LOCALAPPDATA%\\TifToAviConverter\\bin\\ffmpeg.exe"
+                        }
+                        className="text-[11px] text-[var(--muted)] truncate font-mono-num selectable"
                       >
                         缓存位置：{managedFfmpegPath || "%LOCALAPPDATA%\\TifToAviConverter\\bin\\ffmpeg.exe"}
                       </p>
@@ -259,8 +266,8 @@ export function SettingsModal({
                       {ffmpegDownload.error
                         ? "重试下载"
                         : ffmpegStatus?.ok
-                          ? "重新下载内置版"
-                          : "一键自动下载 (~28 MB)"}
+                          ? "重新下载"
+                          : "一键下载"}
                     </IconButton>
                   </div>
                 )}
@@ -273,11 +280,8 @@ export function SettingsModal({
               </div>
             </div>
 
-            <div>
-              <p className="text-[13px] font-semibold text-[var(--text)]">MP4 批量默认输出目录</p>
-              <p className="text-[11.5px] text-[var(--muted)] mb-1.5">
-                留空则默认输出到源 AVI 同目录
-              </p>
+            <div className="space-y-1.5">
+              <p className="text-[13px] font-semibold text-[var(--text)]">MP4 默认输出目录</p>
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"
@@ -305,25 +309,6 @@ export function SettingsModal({
                   选择
                 </IconButton>
               </div>
-            </div>
-          </section>
-
-          {/* Shortcuts */}
-          <section className="pt-3 border-t border-[var(--border)]">
-            <SectionLabel>键盘快捷方式</SectionLabel>
-            <div className="mt-2 grid grid-cols-2 gap-x-8 gap-y-2 text-[12px]">
-              {[
-                ["打开目录 / AVI", "Ctrl+O"],
-                ["开始导出", "Ctrl+Enter"],
-                ["播放 / 暂停预览", "Space"],
-                ["逐帧浏览", "← / →"],
-                ["取消 / 关闭", "Esc"],
-              ].map(([label, key]) => (
-                <div key={label} className="flex items-center justify-between gap-2">
-                  <span className="text-[var(--text-secondary)]">{label}</span>
-                  <kbd className="kbd">{key}</kbd>
-                </div>
-              ))}
             </div>
           </section>
 
