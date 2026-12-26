@@ -1,0 +1,255 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  /* VS Code Light Modern */
+  --editor-bg: #ffffff;
+  --workbench-bg: #f8f8f8;
+  --surface-subtle: #f3f3f3;
+  --surface-hover: #e8e8e8;
+  --list-active-bg: #e4eefa;
+  --list-active-border: #005fb8;
+
+  --input-bg: #ffffff;
+  --input-border: #cecece;
+  --border: #e5e5e5;
+  --border-subtle: #ececec;
+  --border-strong: #c8c8c8;
+
+  --primary: #005fb8;
+  --primary-hover: #0258a8;
+  --primary-pressed: #004c94;
+  --primary-soft: #ebf4fc;
+  --primary-border: #9ac6ee;
+
+  --text: #1f1f1f;
+  --text-secondary: #3b3b3b;
+  --muted: #616161;
+
+  --success: #16825d;
+  --success-soft: rgba(22, 130, 93, 0.11);
+  --warn: #b45309;
+  --warn-accent: #bf8803;
+  --warn-soft: rgba(191, 136, 3, 0.12);
+  --error: #c72e0f;
+  --error-soft: rgba(199, 46, 15, 0.1);
+
+  --timeline-bg: #f8f8f8;
+  --timeline-track: #ffffff;
+  --timeline-border: #d4d4d4;
+  --tooltip-bg: #ffffff;
+  --tooltip-border: #d4d4d4;
+  --tooltip-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+  --watermark: #e4e4e4;
+
+  --shadow-popover: 0 8px 28px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  --scrim: rgba(0, 0, 0, 0.22);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  /* VS Code Dark Modern */
+  --editor-bg: #1f1f1f;
+  --workbench-bg: #181818;
+  --surface-subtle: #252526;
+  --surface-hover: #2a2d2e;
+  --list-active-bg: #04395e;
+  --list-active-border: #0078d4;
+
+  --input-bg: #313131;
+  --input-border: #3c3c3c;
+  --border: #2b2b2b;
+  --border-subtle: #2a2a2a;
+  --border-strong: #454545;
+
+  --primary: #0078d4;
+  --primary-hover: #026ec1;
+  --primary-pressed: #005fa8;
+  --primary-soft: rgba(0, 120, 212, 0.2);
+  --primary-border: rgba(0, 120, 212, 0.55);
+
+  --text: #cccccc;
+  --text-secondary: #b5b5b5;
+  --muted: #8b8b8b;
+
+  --success: #3fb950;
+  --success-soft: rgba(63, 185, 80, 0.15);
+  --warn: #cca700;
+  --warn-accent: #d7ba7d;
+  --warn-soft: rgba(204, 167, 0, 0.15);
+  --error: #f14c4c;
+  --error-soft: rgba(241, 76, 76, 0.16);
+
+  --timeline-bg: #181818;
+  --timeline-track: #1f1f1f;
+  --timeline-border: #3c3c3c;
+  --tooltip-bg: #252526;
+  --tooltip-border: #454545;
+  --tooltip-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  --watermark: #363636;
+
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px #3c3c3c;
+  --scrim: rgba(0, 0, 0, 0.5);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: var(--editor-bg);
+    color: var(--text);
+    font-family: "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+}
+
+.font-mono-num {
+  font-family: "Cascadia Mono", Consolas, "SFMono-Regular", Menlo, "Microsoft YaHei UI", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.checkerboard-light {
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(45deg, #efefef 25%, transparent 25%),
+    linear-gradient(-45deg, #efefef 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #efefef 75%),
+    linear-gradient(-45deg, transparent 75%, #efefef 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+[data-theme="dark"] .checkerboard-light {
+  background-color: #181818;
+  background-image:
+    linear-gradient(45deg, #222222 25%, transparent 25%),
+    linear-gradient(-45deg, #222222 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #222222 75%),
+    linear-gradient(-45deg, transparent 75%, #222222 75%);
+}
+
+.vsc-input {
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  color: var(--text);
+  border-radius: 4px;
+  outline: none;
+  transition: border-color 100ms ease;
+}
+
+.vsc-input:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.vsc-input:focus {
+  border-color: var(--primary);
+  outline: 1px solid var(--primary);
+  outline-offset: -1px;
+}
+
+.vsc-input-error {
+  border-color: var(--error) !important;
+  outline: 1px solid var(--error) !important;
+  outline-offset: -1px;
+}
+
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 3px;
+  background: var(--workbench-bg);
+  border: 1px solid #dcdcdc;
+  border-bottom-color: #c8c8c8;
+  font-family: "Segoe UI", "Cascadia Mono", Consolas, sans-serif;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--muted);
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.06);
+}
+
+[data-theme="dark"] .kbd {
+  background: #282828;
+  border-color: #3f3f3f;
+  border-bottom-color: #4c4c4c;
+  color: #a0a0a0;
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+}
+
+.kbd-plus {
+  font-size: 11px;
+  color: var(--muted);
+  opacity: 0.65;
+  padding: 0 3px;
+}
+
+.selectable {
+  user-select: text;
+}
+
+/* VS Code flat thin scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 100, 100, 0.28) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(100, 100, 100, 0.24);
+  border-radius: 0;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 100, 100, 0.44);
+}
+
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-modal-in {
+  animation: modal-in 120ms ease-out;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-fade-in {
+  animation: fade-in 100ms ease-out;
+}

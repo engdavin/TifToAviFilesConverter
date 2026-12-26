@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::path::Path;
 use tif_to_avi_converter::converter::{convert_tif_to_avi, ConversionOptions};
+#[cfg(feature = "legacy-egui")]
 use tif_to_avi_converter::ui::run_gui;
 
 fn write_rgb_tiff(path: &Path, width: u32, height: u32, value: u8) -> anyhow::Result<()> {
@@ -63,6 +64,7 @@ fn run_self_test(report_path: &Path) -> i32 {
             codec: "AUTO".to_string(),
             resize_to_first: true,
             verify_output: true,
+            ..Default::default()
         };
 
         let res = convert_tif_to_avi(&options, |_, _, _| {}, |_, _| {}, None)?;
@@ -104,8 +106,16 @@ fn main() {
         let code = run_self_test(Path::new(&args[2]));
         std::process::exit(code);
     }
-    if let Err(err) = run_gui() {
-        eprintln!("GUI 启动失败: {err}");
+    #[cfg(feature = "legacy-egui")]
+    {
+        if let Err(err) = run_gui() {
+            eprintln!("GUI 启动失败: {err}");
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(feature = "legacy-egui"))]
+    {
+        eprintln!("当前构建未启用 legacy-egui GUI，请运行 Tauri v2 版本或使用 --self-test <report.json>");
         std::process::exit(1);
     }
 }

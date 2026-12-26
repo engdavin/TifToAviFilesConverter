@@ -41,13 +41,21 @@
 
 ## 构建与运行
 
-### 开发运行
+### 方式一：Tauri v2 桌面界面（React + TypeScript + Tailwind CSS，推荐）
+
+```bash
+pnpm install
+pnpm tauri dev    # 开发调试
+pnpm tauri build  # 打包安装程序与可执行文件
+```
+
+### 方式二：原版 egui 桌面界面（向后兼容保留）
 
 ```bash
 cargo run
 ```
 
-### 运行单元测试
+### 运行核心单元测试
 
 ```bash
 cargo test
@@ -59,26 +67,29 @@ cargo test
 cargo run -- --self-test report.json
 ```
 
-### 发布构建
+### 核心库 / 原版发布构建
 
 ```bash
 cargo build --release
 ```
 
-构建产物位于 `target/release/TifToAviConverter`（Windows 下为 `TifToAviConverter.exe`）。
+构建产物位于 `target/release/TifToAviConverter`（Windows 下为 `TifToAviConverter.exe`）；Tauri v2 构建产物位于 `src-tauri/target/release/`。
 
 ## 项目结构
 
 ```text
-Cargo.toml
+package.json / vite.config.ts / tsconfig.json / index.html
+frontend/       # Tauri v2 React + TypeScript + Tailwind CSS 界面
+src-tauri/      # Tauri v2 Rust 命令薄壳（IPC 二进制预览 + Channel 进度推流）
+Cargo.toml      # 核心引擎 crate（默认启用 legacy-egui feature 兼容原版界面）
 src/
-  main.rs       # 入口与 --self-test 自检
+  main.rs       # 原版入口与 --self-test 自检
   lib.rs        # 模块导出
-  config.rs     # 配置持久化
-  converter.rs  # 扫描/前缀检测/转换引擎/批量扫描
-  avi.rs        # AVI 写入器（MJPG/IYUV）、ffmpeg 后端、AVI 校验解析
-  ui.rs         # egui/eframe 桌面界面
+  config.rs     # 配置持久化（兼容旧版 config.json，新增 MP4/FFmpeg 设置）
+  converter.rs  # TIF 扫描/转换引擎、批量扫描、AVI→MP4 转换与 JPEG 预览编码
+  avi.rs        # AVI 写入器（MJPG/IYUV）、ffmpeg 探测与 AVI 完整头解析
+  ui.rs         # 原版 egui/eframe 桌面界面（可选 feature: legacy-egui）
 tests/
-  converter.rs  # 核心逻辑与配置单元测试
+  converter.rs  # 核心逻辑、AVI 解析、MP4 参数、预览编码与配置单元测试
 assets/app.ico
 ```

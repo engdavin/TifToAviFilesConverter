@@ -2,10 +2,13 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tif_to_avi_converter::avi::parse_avi;
 use tif_to_avi_converter::config::{load_config, save_config, AppConfig};
 use tif_to_avi_converter::converter::{
-    convert_tif_to_avi, detect_prefixes, extract_number, scan_batch_root, scan_tif_folder,
-    suggest_output_path, ConversionOptions, ConvertError,
+    build_ffmpeg_mp4_args, convert_avi_to_mp4, convert_tif_to_avi, detect_prefixes, extract_number,
+    is_codec_mp4_remux_safe, is_codec_raw_uncompressed, parse_ffmpeg_progress_frame,
+    read_preview_jpeg, scan_batch_root, scan_tif_folder, suggest_mp4_path, suggest_output_path,
+    ConversionOptions, ConvertError, Mp4Mode, Mp4Options,
 };
 use tiff::encoder::colortype::{Gray16, Gray8, RGB8, RGBA8};
 use tiff::encoder::TiffEncoder;
@@ -295,8 +298,257 @@ fn batch_root_scan_and_config_roundtrip() {
         resize_to_first: false,
         verify_output: true,
         dark_mode: true,
+        ffmpeg_path: "C:\\tools\\ffmpeg.exe".to_string(),
+        auto_export_mp4: true,
+        mp4_mode: "math_lossless".to_string(),
+        mp4_preset: "slow".to_string(),
+        mp4_faststart: false,
+        mp4_keep_audio: false,
+        mp4_keep_source_avi: false,
+        mp4_output_dir: temp.path().join("mp4_out").to_string_lossy().to_string(),
     };
     assert!(save_config(&cfg, Some(&cfg_path)));
     let loaded = load_config(Some(&cfg_path));
     assert_eq!(loaded, cfg);
+
+    // Backward compatibility with legacy config.json missing new MP4/FFmpeg fields
+    let legacy_path = temp.path().join("legacy.json");
+    fs::write(
+        &legacy_path,
+        r#"{"input_folder":"","output_folder":"","fps":15.0,"codec":"MJPG"}"#,
+    )
+    .unwrap();
+    let legacy = load_config(Some(&legacy_path));
+    assert_eq!(legacy.fps, 15.0);
+    assert_eq!(legacy.codec, "MJPG");
+    assert_eq!(legacy.mp4_mode, "visual_lossless");
+    assert_eq!(legacy.mp4_preset, "medium");
+    assert!(legacy.mp4_faststart);
+    assert!(legacy.mp4_keep_audio);
+    assert!(legacy.mp4_keep_source_avi);
+    assert!(!legacy.auto_export_mp4);
+}
+
+#[test]
+fn avi_parse_extracts_codec_fps_and_size() {
+    let temp = temp_dir();
+    let seq_dir = temp.path().join("parse_seq");
+    fs::create_dir_all(&seq_dir).unwrap();
+    for idx in 1..=3u32 {
+        write_rgb_pixels(&seq_dir.join(format!("p_T{idx}.tif")), 64, 48, [100, 120, 140]);
+    }
+
+    let mjpg_avi = temp.path().join("mjpg.avi");
+    convert_tif_to_avi(
+        &ConversionOptions {
+            input_folder: seq_dir.to_string_lossy().to_string(),
+            output_video: mjpg_avi.to_string_lossy().to_string(),
+            prefix: "p_T".to_string(),
+            fps: 24.0,
+            codec: "MJPG".to_string(),
+            ..Default::default()
+        },
+        |_, _, _| {},
+        |_, _| {},
+        None,
+    )
+    .unwrap();
+    let mjpg_info = parse_avi(&mjpg_avi).unwrap();
+    assert_eq!(mjpg_info.codec, "MJPG");
+    assert_eq!((mjpg_info.width, mjpg_info.height), (64, 48));
+    assert_eq!(mjpg_info.frame_count, 3);
+    assert!((mjpg_info.fps - 24.0).abs() < 0.05);
+    assert!(!mjpg_info.has_audio);
+    assert!(mjpg_info.file_size_bytes > 0);
+
+    let iyuv_avi = temp.path().join("iyuv.avi");
+    convert_tif_to_avi(
+        &ConversionOptions {
+            input_folder: seq_dir.to_string_lossy().to_string(),
+            output_video: iyuv_avi.to_string_lossy().to_string(),
+            prefix: "p_T".to_string(),
+            fps: 12.5,
+            codec: "IYUV".to_string(),
+            ..Default::default()
+        },
+        |_, _, _| {},
+        |_, _| {},
+        None,
+    )
+    .unwrap();
+    let iyuv_info = parse_avi(&iyuv_avi).unwrap();
+    assert_eq!(iyuv_info.codec, "IYUV");
+    assert_eq!(iyuv_info.frame_count, 3);
+    assert!((iyuv_info.fps - 12.5).abs() < 0.05);
+    assert!(!iyuv_info.has_audio);
+}
+
+#[test]
+fn mp4_helpers_and_ffmpeg_args_builder() {
+    assert!(is_codec_mp4_remux_safe("H264"));
+    assert!(is_codec_mp4_remux_safe("divx"));
+    assert!(is_codec_mp4_remux_safe("XVID"));
+    assert!(!is_codec_mp4_remux_safe("MJPG"));
+    assert!(!is_codec_mp4_remux_safe("IYUV"));
+    assert!(is_codec_raw_uncompressed("IYUV"));
+    assert!(!is_codec_raw_uncompressed("MJPG"));
+
+    assert_eq!(parse_ffmpeg_progress_frame("frame=142"), Some(142));
+    assert_eq!(parse_ffmpeg_progress_frame("frame=  7 "), Some(7));
+    assert_eq!(parse_ffmpeg_progress_frame("fps=29.97"), None);
+
+    let temp = temp_dir();
+    let input = temp.path().join("sample.avi");
+    let same_dir = suggest_mp4_path(&input, None);
+    assert_eq!(same_dir, temp.path().join("sample.mp4"));
+    let custom_dir = temp.path().join("out");
+    assert_eq!(suggest_mp4_path(&input, Some(&custom_dir)), custom_dir.join("sample.mp4"));
+
+    // 1. Visual lossless with odd resolution & no audio
+    let odd_info = tif_to_avi_converter::avi::AviInfo {
+        frame_count: 10,
+        width: 641,
+        height: 480,
+        fps: 30.0,
+        codec: "MJPG".to_string(),
+        has_audio: false,
+        file_size_bytes: 1024,
+    };
+    let opts_visual = Mp4Options {
+        mode: Mp4Mode::VisualLossless,
+        preset: "fast".to_string(),
+        faststart: true,
+        keep_audio: true,
+        ..Default::default()
+    };
+    let args_v = build_ffmpeg_mp4_args(&input, &same_dir, &opts_visual, Some(&odd_info));
+    assert!(args_v.contains(&"-vf".to_string()));
+    assert!(args_v.contains(&"pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string()));
+    assert!(args_v.contains(&"17".to_string()));
+    assert!(args_v.contains(&"yuv420p".to_string()));
+    assert!(args_v.contains(&"-an".to_string()));
+    assert!(args_v.contains(&"+faststart".to_string()));
+
+    // 2. Math lossless with audio
+    let even_audio = tif_to_avi_converter::avi::AviInfo {
+        frame_count: 10,
+        width: 640,
+        height: 480,
+        fps: 30.0,
+        codec: "MJPG".to_string(),
+        has_audio: true,
+        file_size_bytes: 1024,
+    };
+    let opts_math = Mp4Options {
+        mode: Mp4Mode::MathLossless,
+        preset: "slow".to_string(),
+        faststart: false,
+        keep_audio: true,
+        ..Default::default()
+    };
+    let args_m = build_ffmpeg_mp4_args(&input, &same_dir, &opts_math, Some(&even_audio));
+    assert!(args_m.contains(&"0".to_string()));
+    assert!(args_m.contains(&"slow".to_string()));
+    assert!(args_m.contains(&"aac".to_string()));
+    assert!(!args_m.contains(&"+faststart".to_string()));
+
+    // 3. Remux copy with audio
+    let opts_copy = Mp4Options {
+        mode: Mp4Mode::RemuxCopy,
+        faststart: true,
+        keep_audio: true,
+        ..Default::default()
+    };
+    let args_c = build_ffmpeg_mp4_args(&input, &same_dir, &opts_copy, Some(&even_audio));
+    assert!(args_c.contains(&"-c:v".to_string()));
+    assert!(args_c.contains(&"-c:a".to_string()));
+    assert!(args_c.contains(&"copy".to_string()));
+}
+
+#[test]
+fn mp4_error_handling_for_raw_remux_and_missing_ffmpeg() {
+    let temp = temp_dir();
+    let seq_dir = temp.path().join("raw_seq");
+    fs::create_dir_all(&seq_dir).unwrap();
+    write_rgb_pixels(&seq_dir.join("r_T1.tif"), 32, 24, [10, 20, 30]);
+    let iyuv_avi = temp.path().join("raw.avi");
+    convert_tif_to_avi(
+        &ConversionOptions {
+            input_folder: seq_dir.to_string_lossy().to_string(),
+            output_video: iyuv_avi.to_string_lossy().to_string(),
+            prefix: "r_T".to_string(),
+            fps: 10.0,
+            codec: "IYUV".to_string(),
+            ..Default::default()
+        },
+        |_, _, _| {},
+        |_, _| {},
+        None,
+    )
+    .unwrap();
+
+    // Raw uncompressed AVI + RemuxCopy should fail with a clear message before invoking ffmpeg
+    let err_raw = convert_avi_to_mp4(
+        &Mp4Options {
+            input_avi: iyuv_avi.to_string_lossy().to_string(),
+            output_mp4: temp.path().join("out_raw.mp4").to_string_lossy().to_string(),
+            mode: Mp4Mode::RemuxCopy,
+            ..Default::default()
+        },
+        |_, _, _| {},
+        |_, _| {},
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_raw.contains("IYUV"), "unexpected error: {err_raw}");
+
+    // Non-existent custom ffmpeg path should fail clearly
+    let err_ff = convert_avi_to_mp4(
+        &Mp4Options {
+            input_avi: iyuv_avi.to_string_lossy().to_string(),
+            output_mp4: temp.path().join("out_ff.mp4").to_string_lossy().to_string(),
+            mode: Mp4Mode::VisualLossless,
+            ffmpeg_path: temp.path().join("does_not_exist_ffmpeg.exe").to_string_lossy().to_string(),
+            ..Default::default()
+        },
+        |_, _, _| {},
+        |_, _| {},
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_ff.contains("ffmpeg"), "unexpected error: {err_ff}");
+}
+
+#[test]
+fn preview_jpeg_encodes_valid_jfif() {
+    let temp = temp_dir();
+    let img_path = temp.path().join("preview_sample.tif");
+    write_rgb_pixels(&img_path, 320, 200, [48, 128, 220]);
+
+    let (w, h, jpeg) = read_preview_jpeg(&img_path, (160, 160), 82).unwrap();
+    assert_eq!((w, h), (160, 100));
+    assert!(jpeg.len() > 16);
+    assert_eq!(jpeg[0], 0xFF);
+    assert_eq!(jpeg[1], 0xD8);
+}
+
+#[test]
+fn managed_ffmpeg_path_has_expected_structure() {
+    let p = tif_to_avi_converter::avi::get_managed_ffmpeg_path();
+    let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if cfg!(windows) {
+        assert_eq!(file_name, "ffmpeg.exe");
+    } else {
+        assert_eq!(file_name, "ffmpeg");
+    }
+    let bin_dir = p.parent().expect("missing bin dir");
+    assert_eq!(bin_dir.file_name().and_then(|s| s.to_str()), Some("bin"));
+    let app_dir = bin_dir.parent().expect("missing app dir");
+    let app_dir_name = app_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    assert!(
+        app_dir_name == "TifToAviConverter" || app_dir_name == ".tif_to_avi_converter",
+        "unexpected app dir name: {app_dir_name}"
+    );
 }
