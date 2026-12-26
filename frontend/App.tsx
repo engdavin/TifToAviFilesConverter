@@ -1496,6 +1496,7 @@ export default function App() {
             }}
             onPickFiles={() => void browseAviFiles()}
             onPickFolder={() => void browseAviFolder()}
+            onStartExport={() => void startMp4Export(false)}
             onPlayVideo={(p) =>
               void api
                 .playVideo(p)
