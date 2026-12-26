@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const ALL_PREFIX_LABEL: &str = "全部 .tif/.tiff 文件（不限前缀）";
+const ALL_PREFIX_LABEL: &str = "全部 .tif/.tiff 文件";
 
 const CODEC_OPTIONS: [(&str, &str); 5] = [
     ("自动推荐 (MJPG)", "AUTO"),

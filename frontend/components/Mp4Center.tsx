@@ -7,12 +7,12 @@ import {
   FolderOpen,
   Loader2,
   Play,
-  Plus,
   Settings,
   X,
+  XCircle,
 } from "lucide-react";
 import { formatBytes, type FfmpegDownloadState, type FfmpegProbeDto, type Mp4QueueItem } from "../types";
-import { Badge, IconButton } from "./Controls";
+import { Badge, EmptyCanvasState, IconButton, type EmptyActionRow } from "./Controls";
 
 interface Mp4CenterProps {
   items: Mp4QueueItem[];
@@ -24,6 +24,7 @@ interface Mp4CenterProps {
   onCloseTab: (id: string) => void;
   onPickFiles: () => void;
   onPickFolder: () => void;
+  onStartExport: () => void;
   onPlayVideo: (path: string) => void;
   onOpenDir: (path: string) => void;
   onDownloadFfmpeg: () => void;
@@ -41,12 +42,38 @@ export function Mp4Center({
   onCloseTab,
   onPickFiles,
   onPickFolder,
+  onStartExport,
   onPlayVideo,
   onOpenDir,
   onDownloadFfmpeg,
   onCancelDownloadFfmpeg,
   onOpenSettings,
 }: Mp4CenterProps) {
+  const emptyRows: EmptyActionRow[] = [
+    {
+      icon: <FileVideo className="w-[15px] h-[15px]" strokeWidth={1.6} />,
+      label: "选择 AVI 文件",
+      keys: ["Ctrl", "O"],
+      onClick: onPickFiles,
+    },
+    {
+      icon: <FolderOpen className="w-[15px] h-[15px]" strokeWidth={1.6} />,
+      label: "选择含 AVI 文件夹",
+      onClick: onPickFolder,
+    },
+    {
+      icon: <Play className="w-[15px] h-[15px]" strokeWidth={1.6} />,
+      label: "开始转 MP4",
+      keys: ["Ctrl", "Enter"],
+      onClick: onStartExport,
+    },
+    {
+      icon: <XCircle className="w-[15px] h-[15px]" strokeWidth={1.6} />,
+      label: "取消 / 关闭",
+      keys: ["Esc"],
+    },
+  ];
+
   return (
     <main className="flex-1 min-w-0 h-full bg-[var(--editor-bg)] flex flex-col">
       {/* VS Code Editor Tab Bar */}
@@ -117,43 +144,7 @@ export function Mp4Center({
       {/* White Editor Canvas */}
       <div className="flex-1 min-h-0 flex items-center justify-center p-6 overflow-y-auto bg-[var(--editor-bg)]">
         {!item ? (
-          <div className="w-full max-w-[520px] px-4 py-8">
-            <h1 className="text-[26px] font-light tracking-[-0.01em] text-[var(--text)]">
-              AVI 无损转 MP4
-            </h1>
-            <p className="mt-1.5 text-[14px] text-[var(--muted)]">
-              支持单个或多个 .avi 视频批量转换，自动识别源编码并推荐最佳无损封装方案。
-            </p>
-            <div className="mt-6 flex flex-wrap items-center gap-2.5">
-              <IconButton
-                variant="primary"
-                onClick={onPickFiles}
-                className="h-[32px] px-4 text-[12.5px] font-medium"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                选择 AVI 文件
-              </IconButton>
-              <IconButton
-                variant="secondary"
-                onClick={onPickFolder}
-                className="h-[32px] px-4 text-[12.5px]"
-              >
-                <FolderOpen className="w-3.5 h-3.5" />
-                选择含 AVI 目录
-              </IconButton>
-            </div>
-            <div className="mt-7 pt-4 border-t border-[var(--border)] space-y-1.5 text-[12px] text-[var(--muted)]">
-              <p>
-                <strong className="text-[var(--text-secondary)]">视觉无损 (CRF 17)</strong>：肉眼几乎无损，Windows / PPT / 微信 / 浏览器全兼容
-              </p>
-              <p>
-                <strong className="text-[var(--text-secondary)]">数学无损 (CRF 0)</strong>：像素级 100% 无损存档，推荐 VLC / PotPlayer 播放
-              </p>
-              <p>
-                <strong className="text-[var(--text-secondary)]">极速封装 (-c copy)</strong>：零重编码秒级完成，仅推荐 H.264 / DIVX / XVID 源
-              </p>
-            </div>
-          </div>
+          <EmptyCanvasState rows={emptyRows} hint="支持直接拖入文件或文件夹" />
         ) : (
           <div className="w-full max-w-[620px] rounded-[6px] bg-[var(--workbench-bg)] border border-[var(--border)] p-5">
             <div className="flex items-start justify-between gap-3">
