@@ -87,12 +87,12 @@ export function Mp4Inspector({
       </div>
 
       <div className="flex-1 overflow-y-auto">
-        <AccordionSection title={item ? "转换模式" : "默认 MP4 参数"}>
+        <AccordionSection title="转换模式">
           <div>
-            <FieldLabel>模式选择</FieldLabel>
             <select
               disabled={running}
               value={activeMode}
+              title={modeMeta.detail}
               onChange={(e) => {
                 const m = e.target.value as Mp4Mode;
                 if (item) onUpdateItem(item.id, { mode: m });
@@ -106,7 +106,10 @@ export function Mp4Inspector({
                 </option>
               ))}
             </select>
-            <p className="mt-1.5 text-[11px] text-[var(--muted)] leading-relaxed">
+            <p
+              title={modeMeta.detail}
+              className="mt-1.5 text-[11px] text-[var(--muted)] leading-relaxed"
+            >
               {modeMeta.hint}
             </p>
           </div>
@@ -201,7 +204,8 @@ export function Mp4Inspector({
           )}
           <div className="space-y-1">
             <ToggleRow
-              label="保留原 AVI 文件"
+              label="保留原文件"
+              title="转换完成后保留原 AVI 文件"
               checked={item ? item.keepSourceAvi : defaults.keepSourceAvi}
               disabled={running}
               onChange={(v) => {
@@ -210,7 +214,8 @@ export function Mp4Inspector({
               }}
             />
             <ToggleRow
-              label="保留音轨（若有）"
+              label="保留音轨"
+              title="若源视频包含音频轨则一并保留"
               checked={item ? item.keepAudio : defaults.keepAudio}
               disabled={running}
               onChange={(v) => {
@@ -219,7 +224,8 @@ export function Mp4Inspector({
               }}
             />
             <ToggleRow
-              label="秒开优化 (faststart)"
+              label="网络秒开优化"
+              title="将 moov atom 移至文件头 (faststart)，便于网页和聊天工具秒开预览"
               checked={item ? item.faststart : defaults.faststart}
               disabled={running}
               onChange={(v) => {
@@ -230,7 +236,7 @@ export function Mp4Inspector({
           </div>
         </AccordionSection>
 
-        <AccordionSection title="FFmpeg 引擎">
+        <AccordionSection title="FFmpeg">
           {ffmpegDownload.active ? (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2 text-[11.5px]">
@@ -277,7 +283,7 @@ export function Mp4Inspector({
                       ? "正在检测..."
                       : ffmpegStatus?.ok
                         ? "已就绪"
-                        : "未检测到 FFmpeg"}
+                        : "未安装"}
                   </span>
                 </div>
                 <button
@@ -295,7 +301,7 @@ export function Mp4Inspector({
                   className="w-full h-[26px] text-[12px] font-medium"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>{ffmpegDownload.error ? "重试一键下载" : "一键下载 FFmpeg"}</span>
+                  <span>{ffmpegDownload.error ? "重试下载" : "下载 FFmpeg"}</span>
                 </IconButton>
               )}
             </div>

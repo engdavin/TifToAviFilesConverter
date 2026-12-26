@@ -6,7 +6,6 @@ import {
   PanelBottom,
   PanelLeft,
   PanelRight,
-  Play,
   Search,
   Square,
   X,
@@ -19,9 +18,6 @@ interface HeaderBarProps {
   mode: AppMode;
   running: boolean;
   importing: boolean;
-  scanning: boolean;
-  ready: boolean;
-  readyCount: number;
   sidebarOpen: boolean;
   logOpen: boolean;
   inspectorOpen: boolean;
@@ -30,8 +26,6 @@ interface HeaderBarProps {
   onToggleLog: () => void;
   onToggleInspector: () => void;
   onAddClick: () => void;
-  onStartExport: () => void;
-  onCancelExport: () => void;
   onBrowseTifFolder: () => void;
   onBrowseAviFiles: () => void;
   onBrowseAviFolder: () => void;
@@ -104,9 +98,6 @@ export function HeaderBar({
   mode,
   running,
   importing,
-  scanning,
-  ready,
-  readyCount,
   sidebarOpen,
   logOpen,
   inspectorOpen,
@@ -115,8 +106,6 @@ export function HeaderBar({
   onToggleLog,
   onToggleInspector,
   onAddClick,
-  onStartExport,
-  onCancelExport,
   onBrowseTifFolder,
   onBrowseAviFiles,
   onBrowseAviFolder,
@@ -394,32 +383,9 @@ export function HeaderBar({
       {/* Right flexible drag spacer */}
       <div className="flex-1 min-w-[16px] h-full" />
 
-      {/* Right: Primary Export button + 3 layout toggles + Windows caption buttons */}
+      {/* Right: 3 layout toggles + Windows caption buttons */}
       <div className="flex items-center h-full shrink-0">
-        {running ? (
-          <button
-            type="button"
-            onClick={onCancelExport}
-            title="取消当前导出 (Esc)"
-            className="h-[26px] px-3 rounded-[5px] bg-[var(--error)] hover:opacity-90 text-white text-[12px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-opacity cursor-pointer"
-          >
-            <X className="w-3 h-3" strokeWidth={2.2} />
-            <span>取消导出</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            disabled={!ready || scanning}
-            onClick={onStartExport}
-            title="开始导出 (Ctrl/Cmd+Enter)"
-            className="h-[26px] px-3 rounded-[5px] bg-[var(--primary)] hover:bg-[var(--primary-hover)] active:bg-[var(--primary-pressed)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-          >
-            <Play className="w-3 h-3 fill-current" />
-            <span>{readyCount > 1 ? `开始导出 (${readyCount})` : "开始导出"}</span>
-          </button>
-        )}
-
-        <div className="flex items-center gap-0.5 ml-2.5">
+        <div className="flex items-center gap-0.5">
           <IconButton
             active={sidebarOpen}
             onClick={onToggleSidebar}

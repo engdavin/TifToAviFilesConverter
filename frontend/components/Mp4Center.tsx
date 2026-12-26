@@ -119,10 +119,10 @@ export function Mp4Center({
         {!item ? (
           <div className="w-full max-w-[520px] px-4 py-8">
             <h1 className="text-[26px] font-light tracking-[-0.01em] text-[var(--text)]">
-              AVI 无损转 MP4
+              AVI 转 MP4
             </h1>
             <p className="mt-1.5 text-[14px] text-[var(--muted)]">
-              支持单个或多个 .avi 视频批量转换，自动识别源编码并推荐最佳无损封装方案。
+              拖入 AVI 文件或文件夹即可开始
             </p>
             <div className="mt-6 flex flex-wrap items-center gap-2.5">
               <IconButton
@@ -131,7 +131,7 @@ export function Mp4Center({
                 className="h-[32px] px-4 text-[12.5px] font-medium"
               >
                 <Plus className="w-3.5 h-3.5" />
-                选择 AVI 文件
+                选择文件
               </IconButton>
               <IconButton
                 variant="secondary"
@@ -139,19 +139,8 @@ export function Mp4Center({
                 className="h-[32px] px-4 text-[12.5px]"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
-                选择含 AVI 目录
+                选择文件夹
               </IconButton>
-            </div>
-            <div className="mt-7 pt-4 border-t border-[var(--border)] space-y-1.5 text-[12px] text-[var(--muted)]">
-              <p>
-                <strong className="text-[var(--text-secondary)]">视觉无损 (CRF 17)</strong>：肉眼几乎无损，Windows / PPT / 微信 / 浏览器全兼容
-              </p>
-              <p>
-                <strong className="text-[var(--text-secondary)]">数学无损 (CRF 0)</strong>：像素级 100% 无损存档，推荐 VLC / PotPlayer 播放
-              </p>
-              <p>
-                <strong className="text-[var(--text-secondary)]">极速封装 (-c copy)</strong>：零重编码秒级完成，仅推荐 H.264 / DIVX / XVID 源
-              </p>
             </div>
           </div>
         ) : (
