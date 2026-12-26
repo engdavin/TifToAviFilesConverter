@@ -266,24 +266,28 @@ export const MP4_MODE_OPTIONS: {
   label: string;
   short: string;
   hint: string;
+  detail: string;
 }[] = [
   {
     value: "visual_lossless",
-    label: "视觉无损 · 高兼容（推荐）",
+    label: "视觉无损（推荐）",
     short: "视觉无损",
-    hint: "H.264 CRF 17 (yuv420p)，肉眼几乎无损，PPT / 微信 / 浏览器全兼容。",
+    hint: "画质几乎无损，全平台兼容",
+    detail: "H.264 CRF 17 (yuv420p)，肉眼几乎无损，PPT / 微信 / 浏览器全兼容。",
   },
   {
     value: "math_lossless",
-    label: "数学无损 · 科研存档（CRF 0）",
+    label: "数学无损（存档）",
     short: "数学无损",
-    hint: "H.264 CRF 0，像素级 100% 数学无损存档；建议用 VLC / PotPlayer 播放。",
+    hint: "100% 无损，建议 VLC / PotPlayer",
+    detail: "H.264 CRF 0，像素级 100% 数学无损存档；建议用 VLC / PotPlayer 播放。",
   },
   {
     value: "remux_copy",
-    label: "极速无损封装（零重编码）",
+    label: "极速封装（不重编码）",
     short: "极速封装",
-    hint: "仅更换 MP4 容器 (-c copy)，秒级完成；仅推荐 H.264 / DIVX / XVID 源。",
+    hint: "秒级完成，仅限 H.264 / DIVX / XVID",
+    detail: "仅更换 MP4 容器 (-c copy)，秒级完成；仅推荐 H.264 / DIVX / XVID 源。",
   },
 ];
 

@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronRight } from "lucide-react";
 import React, { useState } from "react";
+import logoWatermark from "../assets/logo-watermark.png";
 
 export function SectionLabel({
   children,
@@ -240,5 +241,99 @@ export function IconButton({
     >
       {children}
     </button>
+  );
+}
+
+export interface EmptyActionRow {
+  icon: React.ReactNode;
+  label: string;
+  keys?: string[];
+  sep?: string;
+  onClick?: () => void;
+}
+
+function KeyCombo({ keys, sep = "+" }: { keys: string[]; sep?: string }) {
+  return (
+    <span className="inline-flex items-center shrink-0">
+      {keys.map((k, idx) => (
+        <React.Fragment key={`${k}-${idx}`}>
+          {idx > 0 && <span className="kbd-plus">{sep}</span>}
+          <kbd className="kbd">{k}</kbd>
+        </React.Fragment>
+      ))}
+    </span>
+  );
+}
+
+/** Centered monochrome tonal silhouette watermark derived from the app logo. */
+function EmptyWatermark() {
+  return (
+    <div
+      aria-hidden="true"
+      className="w-[168px] h-[168px] select-none pointer-events-none bg-[var(--watermark)]"
+      style={{
+        WebkitMaskImage: `url(${logoWatermark})`,
+        maskImage: `url(${logoWatermark})`,
+        WebkitMaskRepeat: "no-repeat",
+        maskRepeat: "no-repeat",
+        WebkitMaskPosition: "center",
+        maskPosition: "center",
+        WebkitMaskSize: "contain",
+        maskSize: "contain",
+      }}
+    />
+  );
+}
+
+export function EmptyCanvasState({
+  rows,
+  hint,
+}: {
+  rows: EmptyActionRow[];
+  hint?: string;
+}) {
+  return (
+    <div className="flex flex-col items-center justify-center -mt-4">
+      <EmptyWatermark />
+      <div className="mt-8 w-[332px] space-y-0.5">
+        {rows.map((row) => {
+          const content = (
+            <>
+              <span className="flex items-center gap-2.5 min-w-0">
+                <span className="text-[var(--muted)] flex items-center shrink-0">
+                  {row.icon}
+                </span>
+                <span className="truncate">{row.label}</span>
+              </span>
+              {row.keys && row.keys.length > 0 && (
+                <KeyCombo keys={row.keys} sep={row.sep} />
+              )}
+            </>
+          );
+          return row.onClick ? (
+            <button
+              key={row.label}
+              type="button"
+              onClick={row.onClick}
+              className="w-full h-[31px] px-2 rounded-[4px] flex items-center justify-between gap-4 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text)] transition-colors cursor-pointer"
+            >
+              {content}
+            </button>
+          ) : (
+            <div
+              key={row.label}
+              className="w-full h-[31px] px-2 rounded-[4px] flex items-center justify-between gap-4 text-[13px] text-[var(--muted)]"
+            >
+              {content}
+            </div>
+          );
+        })}
+      </div>
+      {hint && (
+        <p className="mt-4 text-[11.5px] text-[var(--muted)]/80 select-none">
+          {hint}
+        </p>
+      )}
+    </div>
   );
 }
