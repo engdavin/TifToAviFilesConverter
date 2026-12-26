@@ -101,7 +101,7 @@ export function SettingsModal({
             </div>
 
             <div className="space-y-1.5">
-              <p className="text-[13px] font-semibold text-[var(--text)]">批量默认输出目录</p>
+              <p className="text-[13px] font-semibold text-[var(--text)]">批量输出目录</p>
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"
@@ -135,10 +135,10 @@ export function SettingsModal({
           {/* FFmpeg & MP4 */}
           <section className="space-y-3 pt-1 border-t border-[var(--border)]">
             <div className="pt-2">
-              <SectionLabel>FFmpeg 引擎</SectionLabel>
+              <SectionLabel>FFmpeg</SectionLabel>
             </div>
             <div className="space-y-1.5">
-              <p className="text-[13px] font-semibold text-[var(--text)]">FFmpeg 路径</p>
+              <p className="text-[13px] font-semibold text-[var(--text)]">可执行文件路径</p>
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"
@@ -196,7 +196,7 @@ export function SettingsModal({
                 >
                   {ffmpegStatus.ok
                     ? `✓ 已就绪 · ${shortFfmpegVersion(ffmpegStatus.version)}${ffmpegStatus.path ? `（${ffmpegStatus.path}）` : ""}`
-                    : "⚠ 未检测到 FFmpeg"}
+                    : "⚠ 未安装"}
                 </p>
               ) : null}
 
@@ -248,13 +248,13 @@ export function SettingsModal({
                     <div className="min-w-0 flex-1">
                       <p className="text-[12px] font-medium text-[var(--text)]">内置 FFmpeg</p>
                       <p
-                        title={
+                        title={`缓存位置：${
                           managedFfmpegPath ||
                           "%LOCALAPPDATA%\\TifToAviConverter\\bin\\ffmpeg.exe"
-                        }
+                        }`}
                         className="text-[11px] text-[var(--muted)] truncate font-mono-num selectable"
                       >
-                        缓存位置：{managedFfmpegPath || "%LOCALAPPDATA%\\TifToAviConverter\\bin\\ffmpeg.exe"}
+                        {managedFfmpegPath || "%LOCALAPPDATA%\\TifToAviConverter\\bin\\ffmpeg.exe"}
                       </p>
                     </div>
                     <IconButton
@@ -267,7 +267,7 @@ export function SettingsModal({
                         ? "重试下载"
                         : ffmpegStatus?.ok
                           ? "重新下载"
-                          : "一键下载"}
+                          : "下载"}
                     </IconButton>
                   </div>
                 )}
@@ -281,7 +281,7 @@ export function SettingsModal({
             </div>
 
             <div className="space-y-1.5">
-              <p className="text-[13px] font-semibold text-[var(--text)]">MP4 默认输出目录</p>
+              <p className="text-[13px] font-semibold text-[var(--text)]">MP4 输出目录</p>
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"

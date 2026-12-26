@@ -264,17 +264,18 @@ export function TimelineDock({
         </span>
         {scan.missing_indices_count > 0 ? (
           <span
+            title="橙色刻度表示缺失的帧索引"
             className="whitespace-nowrap shrink-0 font-medium"
             style={{ color: darkSurface ? "#d7ba7d" : "var(--warn)" }}
           >
-            ▲ 橙色刻度 = 跳号 {scan.missing_indices_count} 帧
+            ▲ 跳号 {scan.missing_indices_count} 帧
           </span>
         ) : (
           <span
             className="whitespace-nowrap shrink-0"
             style={{ color: darkSurface ? "#3fb950" : "var(--success)" }}
           >
-            ● 序列连续，无跳号
+            ● 序列连续
           </span>
         )}
       </div>

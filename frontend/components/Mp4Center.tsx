@@ -201,16 +201,16 @@ export function Mp4Center({
                     )}
                     <span>
                       {item.info.raw_uncompressed
-                        ? "无压缩原始流，不支持零重编码封装；请选择「视觉无损」或「数学无损」模式。"
+                        ? "原始无压缩视频，请使用「视觉无损」或「数学无损」。"
                         : item.info.remux_safe
-                          ? "该编码兼容 MP4 容器，可直接使用「极速无损封装」秒级完成。"
-                          : "该编码在 MP4 容器中通用播放器兼容性较差，推荐使用「视觉无损 (CRF 17)」或「数学无损 (CRF 0)」。"}
+                          ? "兼容 MP4，可直接「极速封装」。"
+                          : "通用兼容性较差，推荐「视觉无损」或「数学无损」。"}
                     </span>
                   </div>
                 </>
               ) : (
                 <div className="rounded-[4px] bg-[var(--warn-soft)] border border-[var(--warn-accent)]/40 px-3 py-2 text-[12px] text-[var(--warn)]">
-                  未能解析 AVI 头信息（仍可交给 FFmpeg 尝试转换）：{item.scanError}
+                  头信息解析失败（仍可尝试转换）：{item.scanError}
                 </div>
               )}
             </div>
@@ -303,9 +303,7 @@ export function Mp4Center({
                         >
                           <Download className="w-3.5 h-3.5" />
                           <span>
-                            {ffmpegDownload.error
-                              ? "重试下载 FFmpeg"
-                              : "一键自动下载 FFmpeg (~28 MB)"}
+                            {ffmpegDownload.error ? "重试下载" : "下载 FFmpeg"}
                           </span>
                         </IconButton>
                         <IconButton
@@ -314,7 +312,7 @@ export function Mp4Center({
                           className="h-[26px] px-2.5 text-[12px]"
                         >
                           <Settings className="w-3.5 h-3.5" />
-                          <span>打开设置</span>
+                          <span>设置</span>
                         </IconButton>
                         {ffmpegDownload.error && (
                           <span className="text-[11px] text-[var(--error)] break-all">

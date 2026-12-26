@@ -192,6 +192,7 @@ export function TifInspector({
                 <select
                   disabled={running}
                   value={item.codec}
+                  title="AUTO 自动按 MJPG → DIVX → IYUV → XVID 回退"
                   onChange={(e) => {
                     onUpdateItem(item.id, { codec: e.target.value });
                     onUpdateDefaults({ codec: e.target.value });
@@ -204,9 +205,6 @@ export function TifInspector({
                     </option>
                   ))}
                 </select>
-                <p className="mt-1 text-[10.5px] text-[var(--muted)]">
-                  AUTO：MJPG → DIVX → IYUV → XVID
-                </p>
               </div>
             </AccordionSection>
 
@@ -253,7 +251,8 @@ export function TifInspector({
 
               <div className="pt-1 border-t border-[var(--border-subtle)] space-y-1">
                 <ToggleRow
-                  label="尺寸不一致时自动缩放"
+                  label="自动缩放"
+                  title="尺寸不一致时自动缩放到首帧尺寸"
                   checked={item.resizeToFirst}
                   disabled={running}
                   onChange={(v) => {
@@ -262,7 +261,8 @@ export function TifInspector({
                   }}
                 />
                 <ToggleRow
-                  label="转换后校验视频完整性"
+                  label="校验输出"
+                  title="转换完成后校验视频帧数与完整性"
                   checked={item.verifyOutput}
                   disabled={running}
                   onChange={(v) => {
@@ -271,7 +271,7 @@ export function TifInspector({
                   }}
                 />
                 <ToggleRow
-                  label="导出后同步生成 MP4"
+                  label="同时生成 MP4"
                   checked={item.alsoExportMp4}
                   disabled={running}
                   title="生成 AVI 后自动调用 FFmpeg 输出同目录同名 .mp4 文件（保留原 AVI）"
@@ -304,7 +304,7 @@ export function TifInspector({
                   {remuxRisk && (
                     <div className="flex items-start gap-1 text-[10.5px] text-[var(--warn)] leading-snug">
                       <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
-                      <span>当前 AVI 编码不支持极速封装，建议改用「视觉无损」。</span>
+                      <span>当前编码不支持极速封装，建议改用视觉无损。</span>
                     </div>
                   )}
                   {ffmpegDownload.active ? (
@@ -334,21 +334,21 @@ export function TifInspector({
                     ffmpegStatus &&
                     !ffmpegStatus.ok && (
                       <div className="flex items-center justify-between gap-2 text-[10.5px] text-[var(--warn)]">
-                        <span className="truncate">未检测到 FFmpeg</span>
+                        <span className="truncate">未安装 FFmpeg</span>
                         <span className="flex items-center gap-2 shrink-0">
                           <button
                             type="button"
                             onClick={onDownloadFfmpeg}
                             className="text-[var(--primary)] font-medium hover:underline cursor-pointer"
                           >
-                            一键下载
+                            下载
                           </button>
                           <button
                             type="button"
                             onClick={onOpenSettings}
                             className="text-[var(--muted)] hover:text-[var(--text)] hover:underline cursor-pointer"
                           >
-                            去设置
+                            设置
                           </button>
                         </span>
                       </div>
@@ -395,9 +395,8 @@ export function TifInspector({
           </>
         ) : (
           <AccordionSection title="默认导出参数">
-            <p className="text-[11.5px] text-[var(--muted)]">添加序列后自动套用以下默认设置。</p>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[12px] text-[var(--text-secondary)]">默认帧率 (FPS)</span>
+              <span className="text-[12px] text-[var(--text-secondary)]">帧率 (FPS)</span>
               <input
                 type="text"
                 value={defaults.fpsText}
@@ -414,9 +413,10 @@ export function TifInspector({
               onChange={(val) => onUpdateDefaults({ fpsText: val })}
             />
             <div>
-              <FieldLabel>默认编码</FieldLabel>
+              <FieldLabel>视频编码</FieldLabel>
               <select
                 value={defaults.codec}
+                title="AUTO 自动按 MJPG → DIVX → IYUV → XVID 回退"
                 onChange={(e) => onUpdateDefaults({ codec: e.target.value })}
                 className="vsc-input h-[26px] w-full px-2 text-[12px] cursor-pointer"
               >
@@ -429,17 +429,20 @@ export function TifInspector({
             </div>
             <div className="pt-1 border-t border-[var(--border-subtle)] space-y-1">
               <ToggleRow
-                label="尺寸不一致时自动缩放"
+                label="自动缩放"
+                title="尺寸不一致时自动缩放到首帧尺寸"
                 checked={defaults.resizeToFirst}
                 onChange={(v) => onUpdateDefaults({ resizeToFirst: v })}
               />
               <ToggleRow
-                label="转换后校验视频完整性"
+                label="校验输出"
+                title="转换完成后校验视频帧数与完整性"
                 checked={defaults.verifyOutput}
                 onChange={(v) => onUpdateDefaults({ verifyOutput: v })}
               />
               <ToggleRow
-                label="导出后同步生成 MP4"
+                label="同时生成 MP4"
+                title="生成 AVI 后自动调用 FFmpeg 输出同目录同名 .mp4 文件（保留原 AVI）"
                 checked={defaults.alsoExportMp4}
                 onChange={(v) => onUpdateDefaults({ alsoExportMp4: v })}
               />

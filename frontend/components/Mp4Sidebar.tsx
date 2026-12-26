@@ -87,13 +87,13 @@ export function Mp4Sidebar({
       <div className="flex-1 overflow-y-auto py-1">
         {items.length === 0 ? (
           <div className="px-4 py-6 text-[12px] text-[var(--muted)] space-y-2.5">
-            <p className="leading-relaxed">尚未添加 .avi 视频文件。</p>
+            <p className="leading-relaxed">暂无视频</p>
             <button
               type="button"
               onClick={onAdd}
               className="w-full h-[28px] rounded-[4px] bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-white text-[12px] font-medium cursor-pointer transition-colors"
             >
-              添加 AVI 文件
+              添加文件
             </button>
           </div>
         ) : (

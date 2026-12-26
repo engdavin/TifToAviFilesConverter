@@ -95,7 +95,7 @@ export function TifSidebar({
       <div className="flex-1 overflow-y-auto py-1">
         {items.length === 0 ? (
           <div className="px-4 py-6 text-[12px] text-[var(--muted)] space-y-2.5">
-            <p className="leading-relaxed">尚未添加图像序列文件夹。</p>
+            <p className="leading-relaxed">暂无序列</p>
             <button
               type="button"
               onClick={onAdd}
